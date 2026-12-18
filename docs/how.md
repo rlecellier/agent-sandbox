@@ -92,9 +92,34 @@ Ce que le prototype a appris :
 - Ce test déterministe est la base de la CI : il ne demande ni jeton ni modèle.
 - Claude Code a besoin d'écrire dans `~/.claude` et `~/.claude.json` : le `HOME` factice ne pourra pas être entièrement en lecture seule, contrairement au test 3.
 
-## Distribution
+## Distribution : un catalogue de types de sandbox
 
-Pour qu'un autre dépôt s'en serve : un dossier `.agent-sandbox/` dans le dépôt appelant, avec une configuration YAML qui décrit des profils de sandbox préconfigurés selon le contexte (par exemple un profil « review en lecture seule », un profil « construire des dépôts piégés » avec un dossier de sortie, un profil avec un domaine de plus autorisé). `agent-sandbox run --profile <nom>` lit ce profil ; les options en ligne de commande le complètent. Format à définir avec le script.
+agent-sandbox contient la configuration de toutes les sandbox qu'on veut lancer, une par **type** : « review de code », « architecture » (`/improve-codebase-architecture`), « construire des dépôts piégés », etc. À côté, des **profils Claude** (N, indépendants des types) : chaque type dit quel profil il utilise, et sans indication il prend le profil vide. Deux types peuvent partager un profil ; un type ne lance pas forcément Claude avec la même config qu'un autre.
+
+Forme envisagée, à fixer avec le script :
+
+```
+sandboxes/
+  review.yaml         # montages (entrée en lecture seule, sortie), domaines autorisés, modèle, limites,
+  architecture.yaml   #   claude_profile: <nom>   (par défaut : empty)
+claude-profiles/
+  empty/              # profil par défaut : rien de plus que la config de base
+  read-only-review/   # copié dans le ~/.claude de l'agent au lancement
+    settings.json     # outils, permissions, /out dans les dossiers autorisés, mode acceptEdits
+    CLAUDE.md
+    skills/
+  architecture/
+    settings.json
+    skills/           # improve-codebase-architecture + codebase-design
+```
+
+`agent-sandbox run <type> --in <dossier> --out <dossier> "<consigne>"` lance un type ; les options en ligne de commande complètent son fichier. Le principe du dossier de config Claude copié dans le conteneur vient de claudeSetup (`project-configs/<nom>/.claude/`).
+
+Ce qui relève de la sécurité de la sandbox, et qu'aucun type ne doit pouvoir lever, va dans un `managed-settings.json` de l'image (priorité la plus haute) : par exemple `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, ou le refus des outils web côté serveur (constat 3 de la review).
+
+Appris au prototype, à encoder dans les profils : sans config, Claude Code n'écrit pas hors de son dossier de travail (il faut `/out` dans les dossiers autorisés) ; `--allowedTools` n'est pas une liste fermée (`--tools` l'est) ; une compétence `disable-model-invocation` ne se lance que par sa commande slash en tête de consigne.
+
+Question ouverte : un dépôt appelant peut-il ajouter ses propres types (un dossier `.agent-sandbox/` chez lui), ou seulement choisir parmi ceux d'agent-sandbox ?
 
 ## Suite
 

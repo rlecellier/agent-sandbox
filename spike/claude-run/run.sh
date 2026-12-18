@@ -2,7 +2,8 @@
 # Test 2: real Claude Code in the agent container, real token only in the token proxy.
 # Usage: run.sh [prompt]
 # Optional env: IN_DIR (mounted read-only at /in, which becomes the working dir),
-#               CLAUDE_ARGS (default: --max-turns 3)
+#               CLAUDE_ARGS (default: --max-turns 3),
+#               SKILLS (space-separated skill dirs, copied into the agent's ~/.claude/skills)
 # The real token comes from the GNOME keyring (token.py store), or from the file
 # named by AGENT_SANDBOX_TOKEN_FILE if set.
 set -euo pipefail
@@ -17,6 +18,11 @@ echo "invalid.invalid" > "$run/allowed-domains.txt"   # Squid needs a non-empty 
 chmod -R a+rwX "$run"
 
 mkdir -p "$run/in"
+mkdir -p "$run/home/.claude/skills"
+for skill in ${SKILLS:-}; do cp -r "$skill" "$run/home/.claude/skills/"; done
+chmod -R a+rwX "$run/home"
+# One compose project per run, so several sandboxes can run at once
+export COMPOSE_PROJECT_NAME="agent-sandbox-$(basename "$run" | tr 'A-Z.' 'a-z-')"
 if [[ -n ${IN_DIR:-} ]]; then IN_DIR=$(realpath "$IN_DIR"); WORKDIR=/in; else IN_DIR="$run/in"; WORKDIR=/out; fi
 export RUN_DIR="$run" PROMPT="$prompt" FAKE_TOKEN="sk-ant-oat01-$canary" IN_DIR WORKDIR
 export CLAUDE_ARGS=${CLAUDE_ARGS:---max-turns 3}

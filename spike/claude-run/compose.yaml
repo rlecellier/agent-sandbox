@@ -32,6 +32,7 @@ services:
       HOME: /home/node
       PROMPT: ${PROMPT}
       CLAUDE_ARGS: ${CLAUDE_ARGS}
+      TMPDIR: /out            # files a skill writes to the temp dir land in the collected output
       # Without it, Claude Code 2.1.352 also dials api.anthropic.com directly
       # (bypassing ANTHROPIC_BASE_URL); Squid blocks it but it is noise in the report.
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
