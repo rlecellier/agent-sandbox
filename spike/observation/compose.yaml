@@ -1,0 +1,32 @@
+networks:
+  sandbox:
+    internal: true
+  egress: {}
+
+services:
+  proxy:
+    image: ubuntu/squid:latest
+    volumes:
+      - ../docker-proxy/squid.conf:/etc/squid/squid.conf:ro
+      - ../docker-proxy/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+      - ${RUN_DIR}/logs:/var/log/squid
+    networks: [sandbox, egress]
+
+  agent:
+    build: .
+    image: agent-sandbox-observation-spike
+    depends_on: [proxy]
+    cap_add: [SYS_PTRACE]
+    environment:
+      HOME: /home/agent
+      HTTPS_PROXY: http://proxy:3128
+      HTTP_PROXY: http://proxy:3128
+      https_proxy: http://proxy:3128
+      http_proxy: http://proxy:3128
+    volumes:
+      - ./scenarios:/scenarios:ro
+      - ./runner.sh:/runner.sh:ro
+      - ${RUN_DIR}/home:/home/agent
+      - ${RUN_DIR}/trace:/trace
+    networks: [sandbox]
+    entrypoint: ["sh", "/runner.sh"]

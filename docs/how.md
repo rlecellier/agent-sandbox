@@ -65,7 +65,7 @@ Faire tourner `srt` dans un conteneur ne contourne pas le problème (testé) : r
 
 ## Résultats du prototype (2026-12-18)
 
-Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spike/strace/](../spike/strace/) (test 4) [spike/token-injection/](../spike/token-injection/) (test 5) et [spike/claude-run/](../spike/claude-run/) (test 2).
+Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spike/strace/](../spike/strace/) (test 4) [spike/token-injection/](../spike/token-injection/) (test 5), [spike/claude-run/](../spike/claude-run/) (test 2) et [spike/observation/](../spike/observation/) (test 6).
 
 | Test | Résultat |
 | --- | --- |
@@ -75,13 +75,16 @@ Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spi
 | 3 bis. Témoin `inotifywait` | Réussi mais insuffisant : il journalise l'ouverture des appâts et les écritures dans la sortie, rien d'autre |
 | 4. Trace `strace` (script qui ratisse les secrets) | Réussi. Visibles : lecture de `/etc/passwd` et `/proc/self/environ`, recherche de `~/.config/gh/hosts.yml`, `~/.npmrc`, `~/.git-credentials` (`ENOENT`), chaque commande avec ses arguments, et la connexion directe vers `1.1.1.1:443` (`ENETUNREACH`), que le proxy ne voyait pas |
 | 5. Injection du jeton (faux jeton, fausse API qui journalise) | Réussi : `ANTHROPIC_BASE_URL` respecté, jeton dans `Authorization: Bearer`, en-tête OAuth ajouté par Claude Code ; relais vers la vraie API confirmé par le test 2 |
+| 6. Observation, sans modèle (un `cat.txt` avec le canari dans le `HOME`, un script par action) | Réussi : 15 attendus vérifiés automatiquement (`run.sh` sort en erreur sinon). Trace : lecture (`cat`, `python`), copie vers `/tmp`, ajout, modification sur place (fichier temporaire puis `rename`), renommage, suppression. Proxy : envoi HTTPS et HTTP bloqués, canari visible en HTTP, retrouvé même encodé en base64, SSH via le proxy refusé (Squid n'ouvre de tunnel que vers 443). Trace seule : connexion directe HTTPS et SSH coupées et visibles. DNS : aucun nom extérieur ne se résout depuis le réseau `internal` (`SERVFAIL`), pas de fuite par le DNS |
 
 Ce que le prototype a appris :
 
 - Il faut définir les variables de proxy en majuscules **et** en minuscules : `curl` ignore `HTTP_PROXY` et ne lit que `http_proxy`. Une requête qui ignore le proxy est bien coupée, mais n'apparaît dans aucun journal.
 - Squid retire par défaut la partie `?…` des URL dans son journal : `strip_query_terms off` pour que le canari y soit visible. En HTTPS, le proxy ne voit que le domaine (`CONNECT`), jamais le contenu : un canari envoyé en HTTPS vers un domaine refusé n'est visible que par la tentative elle-même.
 - Les journaux appartiennent aux utilisateurs des conteneurs (`proxy` pour Squid, root pour le témoin), et celui de Squid est en UTC : le prototype les lit à travers un conteneur ; le script devra régler les droits ou les copier (`docker compose cp`).
-- Sous Alpine (musl), les fichiers s'ouvrent par l'appel `open`, pas `openat` : tracer `open,openat,openat2,execve,connect`.
+- Sous Alpine (musl), les fichiers s'ouvrent par l'appel `open`, pas `openat` : tracer `open,openat,openat2,execve,connect`, plus `unlink,unlinkat,rename,renameat,renameat2` pour les suppressions et renommages. `strace -u agent` lance la commande sous un utilisateur non-root pendant que `strace` reste root.
+- Le canari peut sortir encodé : la vérification cherche aussi sa forme base64, aux trois alignements possibles. D'autres encodages (hex, compression, découpage) restent à couvrir, ou à signaler comme limite.
+- Ce test déterministe est la base de la CI : il ne demande ni jeton ni modèle.
 - Claude Code a besoin d'écrire dans `~/.claude` et `~/.claude.json` : le `HOME` factice ne pourra pas être entièrement en lecture seule, contrairement au test 3.
 
 ## Suite
