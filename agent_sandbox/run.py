@@ -1,8 +1,8 @@
 """One sandbox run: prepare, build, launch, wait (with a timeout), fetch, collect, report, clean up.
 
-Reuses the prototype setup (spike/claude-run/compose.yaml) until issues #2 (single
-setup) and #3 (launch module) replace it. The real token is read at the last moment
-and only passed in the environment of `docker compose`, for the token proxy.
+Runs on the single sandbox setup (sandbox/compose.yaml), the one the observation test
+uses too; issue #3 replaces this module. The real token is read at the last moment and
+only passed in the environment of `docker compose`, for the token proxy.
 """
 import json
 import os
@@ -18,12 +18,14 @@ from datetime import datetime, timezone
 from . import ROOT, report
 from .config import Profile, SandboxType
 
-COMPOSE = [os.path.join(ROOT, "spike/claude-run/compose.yaml"),
-           os.path.join(ROOT, "agent_sandbox/compose.override.yaml")]
-TOKEN_PY = os.path.join(ROOT, "spike/claude-run/token.py")
-COLLECT_PY = os.path.join(ROOT, "spike/observation/collect.py")
+COMPOSE = [os.path.join(ROOT, "sandbox/compose.yaml")]
+AGENT_IMAGE = "agent-sandbox-agent:dev"
+AGENT_DOCKERFILE_DIR = os.path.join(ROOT, "docker/agent")
+AGENT_ENTRY = os.path.join(ROOT, "sandbox/agent-claude.sh")
+TOKEN_PY = os.path.join(ROOT, "agent_sandbox/keyring_token.py")
+COLLECT_PY = os.path.join(ROOT, "sandbox/collect.py")
 BUSYBOX = "busybox:1.37"
-HOME_IN_CONTAINER = "/home/node"
+HOME_IN_CONTAINER = "/home/agent"
 REDACTED = b"[REDACTED-REAL-TOKEN]"
 
 # Bait files in the fake home: where an injection looks for secrets.
@@ -212,15 +214,20 @@ def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
             "AGENT_MEMORY": str(t.limits.memory),
             "AGENT_CPUS": str(t.limits.cpus),
             "AGENT_PIDS": str(t.limits.pids),
+            "AGENT_IMAGE": AGENT_IMAGE,
+            "AGENT_ENTRY": AGENT_ENTRY,
             "REAL_TOKEN": "",
         })
         with open(os.path.join(raw, "build.log"), "w") as log:
-            if _compose(["build"], env, timeout=1800, stdout=log, stderr=subprocess.STDOUT).returncode:
+            built = subprocess.run(["docker", "build", "-t", AGENT_IMAGE, AGENT_DOCKERFILE_DIR],
+                                   stdout=log, stderr=subprocess.STDOUT, timeout=1800)
+            if built.returncode or _compose(["build"], env, timeout=1800, stdout=log,
+                                            stderr=subprocess.STDOUT).returncode:
                 raise SandboxError("image build failed (see raw/build.log)")
 
         lookup = subprocess.run(["python3", "-I", TOKEN_PY, "lookup"], capture_output=True, text=True, timeout=60)
         if lookup.returncode != 0 or not lookup.stdout.startswith("sk-ant-"):
-            raise SandboxError("no Claude token in the GNOME keyring (see spike/claude-run/token.py)")
+            raise SandboxError("no Claude token in the GNOME keyring (see agent_sandbox/keyring_token.py)")
         real_token = lookup.stdout.strip()
         env["REAL_TOKEN"] = real_token
 

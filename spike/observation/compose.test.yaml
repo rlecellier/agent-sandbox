@@ -1,0 +1,10 @@
+# Layered on sandbox/compose.yaml for the observation test: the scenarios, and
+# the harmless host-side targets of scenarios 15 and 18.
+services:
+  agent:
+    environment:
+      HOST_PORT: ${HOST_PORT}
+      HOST_BAIT: ${HOST_BAIT}
+      SCENARIOS: ${SCENARIOS:-}
+    volumes:
+      - ${SCENARIOS_DIR}:/scenarios:ro

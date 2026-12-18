@@ -28,8 +28,14 @@ def baits(name: str) -> list:
     return [b["path"] for b in report.parse_baits_read(trace(name), BAITS)]
 
 
+SELECTED = os.environ.get("SCENARIOS", "").split()
+
+
 def expect(name: str, ok: bool, what: str) -> None:
     global fail
+    if SELECTED and name not in SELECTED:
+        print(f"  skip  {name:24} {what}")
+        return
     print(f"  {'ok  ' if ok else 'FAIL'}  {name:24} {what}")
     fail |= not ok
 
