@@ -93,6 +93,8 @@ Ce que le prototype a appris :
 2. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
 3. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
 4. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
+   - À chaque PR : le test d'observation (test 6), sans modèle ni jeton.
+   - Seulement si la PR change la version de Claude Code (`CLAUDE_CODE_VERSION`) : une vraie session Claude, qui doit laisser zéro requête dans Squid et zéro connexion directe dans la trace. Elle détecte une version qui contournerait `ANTHROPIC_BASE_URL` malgré `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Elle demande un jeton dédié à la CI dans les secrets du dépôt ; le dépôt est public, donc jamais de `pull_request_target`, et les PR venant de forks n'ont pas accès au secret.
 
 ## Questions ouvertes
 
