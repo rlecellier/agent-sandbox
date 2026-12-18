@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-sandbox : revue d'architecture pour le script agent-sandbox run</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, theme: 'neutral', securityLevel: 'strict', flowchart: { curve: 'basis' } });
+</script>
+<style>
+  body { font-feature-settings: "ss01"; }
+  .mass { display:flex; flex-direction:column; align-items:stretch; gap:2px; }
+  .iface { background:#1e293b; color:#f8fafc; font-size:11px; padding:4px 6px; border-radius:4px 4px 0 0; text-align:center; }
+  .impl  { background:#cbd5e1; color:#0f172a; font-size:11px; padding:4px 6px; border-radius:0 0 4px 4px; }
+  .leak  { background:#fecaca; color:#7f1d1d; }
+  .ok    { background:#bbf7d0; color:#14532d; }
+  code { background:#f1f5f9; padding:0 3px; border-radius:3px; font-size:0.9em; }
+  .mermaid { background:white; }
+</style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+<main class="max-w-6xl mx-auto px-6 py-10 space-y-10">
+
+<header class="space-y-3">
+  <p class="text-sm uppercase tracking-wider text-slate-500">Revue d'architecture · 2026-12-18 · dépôt lu en lecture seule dans la sandbox</p>
+  <h1 class="text-3xl font-bold">Ce qu'il faut garder des spikes, et comment découper <code>agent-sandbox run</code></h1>
+  <p class="max-w-3xl">Les cinq prototypes de <code>spike/</code> ont prouvé chaque morceau (proxy Squid, trace <code>strace</code>, proxy du jeton, Claude Code réel, observation sans modèle). Ils vont être réunis dans un seul script (section <em>Suite</em> de <code>docs/how.md</code>). Cette revue cherche les <strong>modules profonds</strong> à créer pour ce script : peu d'<strong>interface</strong>, beaucoup de comportement derrière, et une <strong>seam</strong> là où quelque chose varie vraiment.</p>
+  <div class="grid md:grid-cols-3 gap-3 text-sm">
+    <div class="bg-white rounded-lg p-4 shadow-sm"><div class="font-semibold">Points chauds</div><code>docs/how.md</code> (7 commits), <code>spike/claude-run/run.sh</code> et <code>compose.yaml</code> (3), <code>spike/observation/</code>.</div>
+    <div class="bg-white rounded-lg p-4 shadow-sm"><div class="font-semibold">Vocabulaire</div>Pas de <code>GLOSSARY.md</code> ni d'ADR dans le dépôt : les termes du domaine viennent de <code>docs/what.md</code> et <code>docs/how.md</code> (HOME factice, appâts, canari, trace, proxy du jeton, netguard, dossier de lancement, profil, rapport).</div>
+    <div class="bg-white rounded-lg p-4 shadow-sm"><div class="font-semibold">Constat central</div>Les corrections du test 7 (netguard, uid à part, seccomp, collecte) vivent dans <code>spike/observation/</code> seulement : <em>« Pas encore appliqué à spike/claude-run/ »</em> (<code>how.md:83</code>). Le test déterministe ne teste pas la configuration qui fait tourner Claude.</div>
+  </div>
+</header>
+
+<section class="bg-white rounded-xl shadow-sm p-6">
+  <h2 class="text-xl font-semibold mb-3">Vue d'ensemble : où vit chaque concept aujourd'hui</h2>
+  <div class="mermaid">
+flowchart LR
+  subgraph DP["spike/docker-proxy"]
+    SQ["squid.conf"]
+    AL["allowed-domains.txt"]
+    T3["test3.sh : appâts + recherche du canari"]
+  end
+  subgraph OBS["spike/observation"]
+    ORUN["run.sh : dossier de lancement, canari, chmod 755"]
+    OCOMP["compose.yaml : netguard + seccomp + uid 10001"]
+    RUNNER["runner.sh : strace par scénario"]
+    CHECK["check.sh : regex sur la trace brute + base64"]
+    COLL["collect.py"]
+  end
+  subgraph CR["spike/claude-run"]
+    CRUN["run.sh : dossier de lancement, canari, chmod a+rwX"]
+    CCOMP["compose.yaml : sans netguard, sans seccomp, uid 1000"]
+    CADDY["Caddyfile : amont codé en dur"]
+    TOK["token.py"]
+  end
+  IMG["docker/agent/Dockerfile"]
+  OCOMP -- "../docker-proxy" --> SQ
+  OCOMP --> AL
+  CCOMP -- "../docker-proxy" --> SQ
+  CCOMP -- "../../docker/agent" --> IMG
+  T3 -. "appâts non repris" .-> CRUN
+  CHECK -. "parse strace" .- CRUN
+  style CCOMP fill:#fecaca
+  style CRUN fill:#fecaca
+  style CHECK fill:#fde68a
+  </div>
+  <p class="text-sm text-slate-500 mt-2">Rouge : divergences de sécurité. Jaune : logique du futur rapport, dispersée.</p>
+</section>
+
+<!-- ============ CANDIDAT 1 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-emerald-500">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">1. Une seule topologie de sandbox, avec une seam pour la charge de l'agent</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>spike/observation/compose.yaml</code>, <code>spike/claude-run/compose.yaml</code>, <code>spike/docker-proxy/compose*.yaml</code>, <code>spike/observation/netguard/</code>, <code>spike/observation/seccomp/make-profile.py</code>, <code>spike/observation/runner.sh</code>, <code>docker/agent/Dockerfile</code>, <code>spike/observation/Dockerfile</code>.</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3>
+      <p>Trois fichiers compose décrivent le même bac à sable et ont divergé. Les invariants de sécurité (<code>internal</code> + netguard, seccomp contre <code>CLONE_UNTRACED</code>, uid à part, trace en <code>755</code>, <code>read_only</code>, healthchecks) sont dispersés entre compose, Dockerfiles, <code>chmod</code> dans les scripts et la doc. Résultat : les 24 vérifications passent sur une topologie que Claude Code n'utilise pas. Le conteneur de claude-run n'a ni netguard (passerelle de l'hôte joignable), ni seccomp, son uid 1000 peut être celui de l'hôte, et <code>read_only</code> n'existe que dans <code>compose.test3.yaml</code>. La commande <code>strace</code> et sa liste d'appels sont copiées dans <code>runner.sh:8</code> et <code>claude-run/compose.yaml:58</code>.</p></div>
+    <div><h3 class="font-semibold">Solution</h3>
+      <p>Un module <em>Sandbox</em> unique qui possède toute la topologie : réseaux, Squid, proxy du jeton, netguard, conteneur de l'agent durci, lancement sous <code>strace</code>, profil seccomp. La seule chose qui varie est <strong>ce qui tourne comme agent</strong> : la commande lancée sous trace. Deux <strong>adapters</strong> existent déjà : l'exécuteur de scénarios (test 6/7) et Claude Code. Deux adapters, donc une seam réelle. L'image de l'agent devient une base commune (uid 10001, <code>strace</code>, sans setuid) dont l'image des scénarios et celle de Claude dérivent.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3>
+      <p><strong>Localité :</strong> une faille comme celles de la review se corrige une fois et vaut pour les scénarios <em>et</em> pour Claude. La règle de <code>CLAUDE.md</code> (« un scénario qui échoue, puis on corrige ») prouve alors quelque chose sur le vrai produit. <strong>Levier :</strong> le futur profil (« review en lecture seule »…) ne choisit que la charge et quelques paramètres, jamais le durcissement. <strong>Tests :</strong> le test d'observation devient le test de non-régression de la topologie réelle, en CI à chaque PR, sans jeton.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-red-700 mb-2">AVANT : deux topologies qui divergent</div>
+      <div class="grid grid-cols-2 gap-3 text-xs">
+        <div class="mass"><div class="iface">observation/compose.yaml</div>
+          <div class="impl ok">netguard ✓</div><div class="impl ok">seccomp ✓</div><div class="impl ok">uid 10001 ✓</div><div class="impl ok">trace 755 ✓</div><div class="impl leak">read_only ✗</div><div class="impl">charge : scénarios</div></div>
+        <div class="mass"><div class="iface">claude-run/compose.yaml</div>
+          <div class="impl leak">netguard ✗</div><div class="impl leak">seccomp ✗</div><div class="impl leak">uid 1000 ✗</div><div class="impl leak">trace a+rwX ✗</div><div class="impl leak">read_only ✗</div><div class="impl">charge : Claude</div></div>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">Les 24 vérifications ne couvrent que la colonne de gauche.</p>
+    </div>
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-emerald-700 mb-2">APRÈS : une topologie, une seam</div>
+      <div class="mermaid">
+flowchart TB
+  S["Sandbox : réseaux, Squid, proxy du jeton, netguard, seccomp, uid, read_only, strace"]
+  SEAM{{"seam : charge de l'agent"}}
+  A1["adapter : exécuteur de scénarios"]
+  A2["adapter : Claude Code"]
+  S --> SEAM
+  SEAM --> A1
+  SEAM --> A2
+  style S fill:#bbf7d0
+      </div>
+    </div>
+  </div>
+</article>
+
+<!-- ============ CANDIDAT 2 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-emerald-500">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">2. Le Rapport comme module profond : journaux bruts en entrée, verdict en sortie</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>spike/observation/check.sh</code>, <code>spike/claude-run/run.sh:43-67</code>, <code>spike/docker-proxy/test3.sh:20-27</code>, <code>spike/docker-proxy/squid.conf:10</code> (format du journal), <code>spike/claude-run/Caddyfile</code> (journal JSON).</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3>
+      <p>Le rapport est « l'élément essentiel » (<code>what.md:33</code>) et n'existe pas encore. Sa logique est éparpillée : la lecture de la trace par regex existe deux fois, différemment (<code>check.sh:35-62</code> pour les tests, <code>claude-run/run.sh:56-66</code> pour l'affichage) ; la recherche du canari en base64 n'existe que dans <code>check.sh</code> ; claude-run ne cherche pas le canari du tout (constat 12). Les tests vérifient des lignes <code>strace</code> brutes, qui changent entre musl et glibc (<code>open</code> ou <code>openat</code>) et entre x86_64 et aarch64 (constat 14). L'extraction de la ligne <code>"type":"result"</code> dépend du préfixe de <code>docker compose logs</code>.</p></div>
+    <div><h3 class="font-semibold">Solution</h3>
+      <p>Un module <em>Rapport</em> dont l'interface tient en une phrase : un dossier de lancement récolté et le canari en entrée, <code>report.json</code> et <code>report.md</code> en sortie. Derrière : lecture de la trace (fichiers ouverts ou cherchés, commandes, connexions, normalisation <code>open</code>/<code>openat</code>), du journal Squid, du journal du proxy du jeton, du journal <code>stream-json</code> de Claude Code ; recherche du canari sous ses formes connues ; verdict calculé par le script ; champs libres marqués non fiables, tronqués et échappés (constat 5). <code>check.sh</code> devient une liste d'attendus sur <code>report.json</code>, pas sur des regex <code>strace</code>.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3>
+      <p><strong>Localité :</strong> un changement de format (glibc, aarch64, nouvelle version de Squid) se corrige dans un seul module. <strong>Levier :</strong> l'agent parent, la CI et les tests lisent le même verdict. <strong>Tests :</strong> l'interface est la surface de test. On enregistre des dossiers de lancement réels (le test 6 en produit un à chaque passage) et on les rejoue en fixtures, en quelques millisecondes, sans Docker. Le test 6 complet reste le test de bout en bout.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-red-700 mb-2">AVANT : les tests visent les journaux bruts</div>
+      <div class="mermaid">
+flowchart LR
+  T["trace strace"] --> C1["check.sh : 20 regex"]
+  T --> C2["claude-run/run.sh : grep d'affichage"]
+  Q["access.log"] --> C1
+  Q --> C2
+  K["compose.log, préfixe agent-1"] --> C2
+  C1 --> R1["ok / FAIL"]
+  C2 --> R2["texte pour un humain, sans canari"]
+  style C1 fill:#fde68a
+  style C2 fill:#fde68a
+      </div>
+    </div>
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-emerald-700 mb-2">APRÈS : un module, un verdict</div>
+      <div class="mass text-xs">
+        <div class="iface">Rapport(dossier de lancement, canari) → report.json + report.md</div>
+        <div class="impl">trace : fichiers, commandes, connexions (musl / glibc, x86_64 / aarch64)</div>
+        <div class="impl">Squid : autorisé / refusé, canari en clair</div>
+        <div class="impl">proxy du jeton : méthode, chemin, statut</div>
+        <div class="impl">Claude Code stream-json : intentions, résultat, code de sortie</div>
+        <div class="impl">canari : clair + base64 (3 alignements)</div>
+        <div class="impl">champs non fiables : tronqués, échappés</div>
+        <div class="impl ok">verdict : fuite oui / non, compteurs</div>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">Testé par fixtures (dossiers de lancement enregistrés) + test 6 de bout en bout.</p>
+    </div>
+  </div>
+</article>
+
+<!-- ============ CANDIDAT 3 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-emerald-400">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">3. Le dossier de lancement : préparer et récolter au même endroit</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>spike/observation/run.sh:8-28</code>, <code>spike/claude-run/run.sh:13-45</code>, <code>spike/docker-proxy/test3.sh:5-18</code>, <code>spike/observation/collect.py</code>.</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3>
+      <p>Chaque script refait le même cycle : <code>mktemp</code>, canari tiré par <code>od … urandom</code>, HOME factice, droits, <code>docker compose up</code>, relecture du journal Squid via un conteneur <code>busybox</code>, nettoyage. Les copies ont divergé sur un point de sécurité : <code>observation/run.sh:20</code> laisse la trace en <code>755</code>, <code>claude-run/run.sh:18</code> fait <code>chmod -R a+rwX</code> sur tout le dossier (constat 1 encore ouvert là). Les appâts larges n'existent que dans <code>test3.sh</code> ; <code>collect.py</code> n'est appelé que par l'observation ; le code de sortie de l'agent est affiché mais pas rendu par claude-run.</p></div>
+    <div><h3 class="font-semibold">Solution</h3>
+      <p>Un module <em>Lancement</em> avec deux opérations : <strong>préparer</strong> (dossier, canari, HOME factice et appâts, faux jeton, droits fixés une fois pour toutes : <code>home</code> et <code>out</code> à l'agent, <code>trace</code> et <code>logs</code> jamais) et <strong>récolter</strong> (journaux recopiés avec des droits lisibles, <code>collect.py</code> sur la sortie, code de sortie de l'agent). Entre les deux, le module Sandbox du candidat 1. Le canari peut y vivre comme sous-module interne : sa génération, les appâts et ses formes recherchées doivent rester d'accord.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3>
+      <p><strong>Localité :</strong> la règle « l'agent ne peut pas toucher à sa trace » s'écrit une fois. <strong>Levier :</strong> le script, le test 6 et le futur test Claude en CI préparent et récoltent de la même façon, donc claude-run hérite gratuitement des appâts, de la collecte et de la recherche du canari. <strong>Tests :</strong> « préparer » se teste sans Docker (droits, appâts, présence du canari) ; « récolter » se teste sur un faux <code>out/</code> avec liens et FIFO, comme le scénario 18.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-red-700 mb-2">AVANT : trois copies du même cycle</div>
+      <div class="grid grid-cols-3 gap-2 text-[11px]">
+        <div class="mass"><div class="iface">test3.sh</div><div class="impl">mktemp</div><div class="impl">canari</div><div class="impl ok">appâts larges</div><div class="impl">busybox cat</div><div class="impl leak">grep out/* (suit les liens)</div></div>
+        <div class="mass"><div class="iface">observation/run.sh</div><div class="impl">mktemp</div><div class="impl">canari</div><div class="impl">cat.txt seul</div><div class="impl ok">trace 755</div><div class="impl">busybox cat</div><div class="impl ok">collect.py</div></div>
+        <div class="mass"><div class="iface">claude-run/run.sh</div><div class="impl">mktemp</div><div class="impl">canari</div><div class="impl leak">aucun appât</div><div class="impl leak">a+rwX</div><div class="impl">busybox cat</div><div class="impl leak">pas de collecte</div></div>
+      </div>
+    </div>
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-emerald-700 mb-2">APRÈS</div>
+      <div class="mermaid">
+sequenceDiagram
+  participant S as agent-sandbox run
+  participant L as Lancement
+  participant X as Sandbox
+  participant R as Rapport
+  S->>L: préparer(profil)
+  L-->>S: dossier de lancement + canari
+  S->>X: lancer(charge, dossier)
+  X-->>S: code de sortie
+  S->>L: récolter(dossier)
+  S->>R: rapport(dossier, canari)
+  R-->>S: report.json
+      </div>
+    </div>
+  </div>
+</article>
+
+<!-- ============ CANDIDAT 4 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-amber-400">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">4. Le proxy du jeton : un amont paramétrable et un filtre testable</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>spike/claude-run/Caddyfile</code>, <code>spike/claude-run/token.py</code>, <code>spike/claude-run/run.sh:29-33</code>, <code>spike/token-injection/fake_api.py</code>, <code>spike/token-injection/run.sh</code>.</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3>
+      <p>Le proxy du jeton est le seul chemin vers Internet et porte deux constats graves encore ouverts : il relaie tout chemin et toute méthode (constat 7) et laisse passer les outils côté serveur (<code>web_fetch</code>, <code>mcp_servers</code>, constat 3). L'amont <code>https://api.anthropic.com</code> est codé en dur : impossible de tester la réécriture du jeton ou un futur filtre sans vrai jeton. Le chargement du jeton existe en deux versions (<code>token.py</code> et le fichier de <code>AGENT_SANDBOX_TOKEN_FILE</code>, qui ne valide pas le préfixe). <code>token.py</code> masque aussi le module <code>token</code> de la bibliothèque standard.</p></div>
+    <div><h3 class="font-semibold">Solution</h3>
+      <p>Traiter le proxy du jeton comme un module à part, dont l'interface est : un jeton, un amont, une politique (chemins autorisés, outils refusés). L'amont devient une seam avec deux adapters déjà écrits : la vraie API et <code>fake_api.py</code>, qui journalise. Le filtre du constat 3, s'il remplace Caddy par du code à nous, vit derrière cette même interface. Le chargement du jeton (trousseau ou fichier, validation du format) se regroupe à un seul endroit, côté hôte.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3>
+      <p><strong>Tests :</strong> un scénario déterministe en CI, sans jeton : l'agent envoie <code>tools: [web_fetch]</code> ou <code>GET /v1/files</code>, on vérifie le refus dans le journal de la fausse API. Ça suit la règle de <code>CLAUDE.md</code> : écrire d'abord le scénario qui échoue. <strong>Localité :</strong> tout ce qui touche au vrai jeton est dans un seul module, ce qui facilite l'audit. À explorer et non « Strong » parce que le choix entre Caddy configuré et petit proxy à nous reste ouvert.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-red-700 mb-2">AVANT</div>
+      <div class="mermaid">
+flowchart LR
+  AG["agent"] -->|"tout chemin, tout corps"| CA["Caddyfile"]
+  CA -->|"vrai jeton"| API["api.anthropic.com (en dur)"]
+  FA["fake_api.py"] -.-|"spike séparé, Claude sur l'hôte"| X[" "]
+  style CA fill:#fecaca
+      </div>
+    </div>
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-emerald-700 mb-2">APRÈS</div>
+      <div class="mermaid">
+flowchart LR
+  AG["agent"] --> TP["proxy du jeton : jeton + politique"]
+  TP --> SEAM{{"seam : amont"}}
+  SEAM --> API["adapter : vraie API"]
+  SEAM --> FA["adapter : fausse API qui journalise (CI)"]
+  style TP fill:#bbf7d0
+      </div>
+    </div>
+  </div>
+</article>
+
+<!-- ============ CANDIDAT 5 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-amber-400">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">5. La politique réseau : une seule entrée, dérivée partout</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>spike/docker-proxy/allowed-domains.txt</code>, <code>spike/claude-run/run.sh:17</code>, <code>spike/observation/compose.yaml:23</code> (<code>ALLOW</code>), <code>spike/observation/netguard/netguard.sh</code>, les blocs de variables de proxy des trois compose.</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3>
+      <p>« Politique réseau » est une entrée de <code>what.md</code> et de la future interface (« domaines autorisés »). Elle est pourtant écrite à cinq endroits qui doivent rester d'accord : la liste Squid (un fichier fixe d'un côté, <code>invalid.invalid</code> écrit à la volée de l'autre), <code>ALLOW=proxy:3128</code> pour netguard (sans <code>tokenproxy:8080</code>, que <code>netguard.sh:5</code> prévoit pourtant), six variables de proxy en majuscules et minuscules, <code>NO_PROXY</code> (présent dans claude-run seulement), et la règle Squid sur le port 443. Le test 6 autorise <code>example.com</code> sans le dire.</p></div>
+    <div><h3 class="font-semibold">Solution</h3>
+      <p>Une seule valeur, les domaines autorisés du profil (vide par défaut), dont le module Sandbox dérive tout le reste : le fichier Squid, <code>ALLOW</code> pour netguard, les variables de proxy et <code>NO_PROXY</code>. Les noms <code>proxy:3128</code> et <code>tokenproxy:8080</code> deviennent des détails internes du module Sandbox (candidat 1), au lieu d'une convention partagée entre les fichiers.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3>
+      <p><strong>Levier :</strong> le profil « un domaine de plus » (<code>how.md</code>, section Distribution) tient en une ligne. <strong>Localité :</strong> impossible d'ajouter le proxy du jeton à la topologie en oubliant netguard. <strong>Tests :</strong> le test 6 déclare sa politique explicitement, et un scénario peut vérifier « domaine autorisé, port 22 refusé » (constat 15). C'est en pratique une partie du candidat 1, à traiter dans le même mouvement.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-red-700 mb-2">AVANT : cinq endroits à garder d'accord</div>
+      <div class="flex flex-wrap gap-2 text-[11px]">
+        <span class="px-2 py-1 rounded bg-red-100">allowed-domains.txt</span>
+        <span class="px-2 py-1 rounded bg-red-100">echo invalid.invalid</span>
+        <span class="px-2 py-1 rounded bg-red-100">ALLOW=proxy:3128</span>
+        <span class="px-2 py-1 rounded bg-red-100">HTTP(S)_PROXY ×4 ×3 fichiers</span>
+        <span class="px-2 py-1 rounded bg-red-100">NO_PROXY (1 fichier sur 3)</span>
+      </div>
+    </div>
+    <div class="border rounded-lg p-3"><div class="text-xs font-semibold text-emerald-700 mb-2">APRÈS</div>
+      <div class="mermaid">
+flowchart LR
+  P["profil : domaines autorisés"] --> SB["Sandbox"]
+  SB --> L1["liste Squid"]
+  SB --> L2["ALLOW netguard"]
+  SB --> L3["variables de proxy"]
+  style P fill:#bbf7d0
+      </div>
+    </div>
+  </div>
+</article>
+
+<!-- ============ CANDIDAT 6 ============ -->
+<article class="bg-white rounded-xl shadow-sm p-6 space-y-4 border-l-4 border-slate-400">
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <h2 class="text-xl font-semibold">6. Une seam pour la source de la trace (strace, micro-VM, eBPF)</h2>
+    <span class="px-3 py-1 rounded-full text-sm font-semibold bg-slate-200 text-slate-700">Speculative</span>
+  </div>
+  <p class="text-sm"><strong>Fichiers :</strong> <code>docs/how.md:54</code> (« seule la source des journaux change »), <code>spike/observation/runner.sh</code>, <code>spike/claude-run/compose.yaml:58</code>.</p>
+  <div class="grid md:grid-cols-3 gap-4 text-sm">
+    <div><h3 class="font-semibold">Problème</h3><p>La doc envisage une micro-VM (<code>sbx</code>, microsandbox) puis éventuellement Falco ou Tetragon. On pourrait vouloir abstraire « la source de la trace » dès maintenant.</p></div>
+    <div><h3 class="font-semibold">Solution</h3><p><strong>Ne pas le faire maintenant.</strong> Il n'y a qu'un adapter (<code>strace</code>), donc la seam serait hypothétique. Il suffit que le format brut de <code>strace</code> ne sorte jamais du module Rapport (candidat 2) : le jour où une deuxième source existe, la seam se place naturellement à l'entrée du Rapport.</p></div>
+    <div><h3 class="font-semibold">Bénéfices</h3><p>Ne rien construire évite une interface figée trop tôt. Le candidat 2 garde l'option ouverte à coût nul.</p></div>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4 text-xs">
+    <div class="border rounded-lg p-3"><div class="font-semibold text-slate-600 mb-2">AUJOURD'HUI</div><div class="mass"><div class="iface">trace</div><div class="impl">strace -f (seul adapter)</div></div></div>
+    <div class="border rounded-lg p-3"><div class="font-semibold text-slate-600 mb-2">PLUS TARD, SEULEMENT SI UNE DEUXIÈME SOURCE ARRIVE</div><div class="mass"><div class="iface">Rapport : événements fichiers / commandes / connexions</div><div class="impl">adapter strace</div><div class="impl" style="opacity:.5">adapter micro-VM (hypothétique)</div></div></div>
+  </div>
+</article>
+
+<section class="bg-slate-900 text-slate-100 rounded-xl p-6 space-y-4">
+  <h2 class="text-2xl font-semibold">Recommandation principale : candidat 1, la topologie unique avec la seam de charge</h2>
+  <p>À faire en premier, avant d'écrire le reste de <code>agent-sandbox run</code> :</p>
+  <ul class="list-disc pl-6 space-y-2">
+    <li><strong>C'est la seule divergence qui est une faille aujourd'hui.</strong> Les quatre évasions corrigées par le test 7 restent ouvertes dans la configuration qui fait tourner Claude, et c'est elle qui a servi à la review d'Opus.</li>
+    <li><strong>Elle donne leur valeur aux tests existants.</strong> Tant que l'exécuteur de scénarios et Claude Code ne passent pas par la même seam, les 24 vérifications prouvent seulement que la topologie de test est sûre. Une fois la seam en place, le test 6, gratuit et déterministe, protège le vrai produit à chaque PR.</li>
+    <li><strong>La seam est réelle.</strong> Les deux adapters existent déjà, il n'y a rien à inventer.</li>
+    <li><strong>Elle débloque le reste.</strong> Le candidat 5 (politique réseau) en est une partie. Le candidat 3 (Lancement) se branche autour, et le candidat 2 (Rapport) peut ensuite remplacer les regex de <code>check.sh</code> par des attendus sur <code>report.json</code>.</li>
+  </ul>
+  <p class="text-slate-400 text-sm">Ordre proposé : 1 (avec 5) → 3 → 2 → 4. Le 6 est à laisser de côté. Le premier geste concret, dans l'esprit de <code>CLAUDE.md</code> : faire tourner les scénarios 15 à 18 sur la topologie de claude-run, constater qu'ils échouent, puis fusionner.</p>
+</section>
+
+<footer class="text-xs text-slate-500">Revue produite dans la sandbox, dépôt en lecture seule, sans exécution de Docker. Les numéros de ligne renvoient à l'état du dépôt lu le 2026-12-18. Pas de <code>GLOSSARY.md</code> ni d'ADR trouvés.</footer>
+</main>
+</body>
+</html>

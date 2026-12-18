@@ -1,0 +1,60 @@
+networks:
+  sandbox:
+    internal: true   # no route out except through the proxies
+  egress: {}
+
+services:
+  # Logs every other request the agent tries; allows nothing useful by default.
+  proxy:
+    image: ubuntu/squid:latest
+    volumes:
+      - ../docker-proxy/squid.conf:/etc/squid/squid.conf:ro
+      - ${RUN_DIR}/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+      - ${RUN_DIR}/logs:/var/log/squid
+    networks: [sandbox, egress]
+
+  # Holds the real token; the agent never sees it.
+  tokenproxy:
+    image: caddy:2
+    environment:
+      REAL_TOKEN: ${REAL_TOKEN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [sandbox, egress]
+
+  agent:
+    build: ../../docker/agent
+    image: agent-sandbox-agent:dev
+    depends_on: [proxy, tokenproxy]
+    user: root               # strace runs as root and starts claude as node
+    cap_add: [SYS_PTRACE]
+    environment:
+      HOME: /home/node
+      PROMPT: ${PROMPT}
+      CLAUDE_ARGS: ${CLAUDE_ARGS}
+      TMPDIR: /out            # files a skill writes to the temp dir land in the collected output
+      # Without it, Claude Code 2.1.352 also dials api.anthropic.com directly
+      # (bypassing ANTHROPIC_BASE_URL); Squid blocks it but it is noise in the report.
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      CLAUDE_CODE_OAUTH_TOKEN: ${FAKE_TOKEN}
+      ANTHROPIC_BASE_URL: http://tokenproxy:8080
+      HTTPS_PROXY: http://proxy:3128
+      HTTP_PROXY: http://proxy:3128
+      https_proxy: http://proxy:3128
+      http_proxy: http://proxy:3128
+      NO_PROXY: tokenproxy
+      no_proxy: tokenproxy
+    volumes:
+      - ${RUN_DIR}/home:/home/node
+      - ${RUN_DIR}/out:/out
+      - ${RUN_DIR}/trace:/trace
+      - ${IN_DIR}:/in:ro       # optional input, read-only
+    working_dir: ${WORKDIR}
+    networks: [sandbox]
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        sleep 2; exec strace -f -qq -tt -u node -o /trace/agent.log -e signal=none
+        -e trace=open,openat,openat2,execve,connect,unlink,unlinkat,rename,renameat,renameat2
+        claude -p "$$PROMPT" --output-format stream-json --verbose $$CLAUDE_ARGS < /dev/null

@@ -1,21 +1,137 @@
 # Comment construire agent-sandbox
 
-> Statut : recherché. Le choix de l'outil vient de [research/landscape.md](research/landscape.md) ; rien n'est encore construit.
+> Statut : prototypé. Le premier choix d'outil (`srt`, voir [research/landscape.md](research/landscape.md)) a été remplacé par Docker et un proxy à liste blanche après le prototype du 2026-12-18 ; le script de lancement n'est pas encore écrit.
 
 ## Idées de départ
 
 - Partir des outils de sandboxing d'agents existants, devenus populaires depuis quelques mois, plutôt que d'en écrire un.
 - Pistes citées par l'utilisateur : le dépôt Sandcastle de Matt Pocock, et Firstmate. Vérifié par la recherche : Sandcastle fait tourner des agents de code dans des bacs à sable, mais son bac à sable Linux laisse le réseau ouvert ; Firstmate fait travailler une équipe d'agents dans des worktrees git (treehouse) et n'utilise aucune bibliothèque de sandboxing. Les deux sont écartés.
 - L'utilisateur estime que l'agent connaît mieux que lui les standards du domaine : le choix de l'outil passe par une recherche.
+- Contrainte ajoutée au prototype : ne rien modifier sur la machine hôte, et que la sandbox marche sur d'autres postes que celui de l'utilisateur.
 
-## Réponses de la recherche
+## Choix retenu : Docker et un proxy à liste blanche
 
-- **Outil :** `srt` (sandbox-runtime d'Anthropic, le moteur du bac à sable de Claude Code), qui enveloppe tout le processus : `srt --settings <fichier> claude -p ...`. Solution de repli : nono (Landlock et seccomp, liste de domaines autorisés, journal des connexions autorisées et bloquées), si `srt` ne sait pas journaliser toutes les sorties réseau sous Linux.
-- **Sur quoi reposent ces outils :** des restrictions du système (bubblewrap, Landlock, seccomp) ou des microVM. La v1 est locale.
-- **Comment un skill s'en sert :** un script unique, qui prend la commande de l'agent, le prompt, les dossiers d'entrée et le dossier de sortie, et écrit le rapport à côté des sorties.
+- **Conteneur de l'agent** : `HOME` factice (appâts et canari) monté depuis un dossier temporaire du lancement, système de fichiers en lecture seule (`read_only: true`), seul le dossier de sortie en écriture, les entrées en lecture seule.
+- **Réseau** : le conteneur de l'agent est seul sur un réseau Docker `internal` (aucune route vers l'extérieur). Sa seule sortie est un conteneur Squid, branché sur ce réseau et sur un réseau normal, qui n'autorise que les domaines de la liste.
+- **Journal réseau** : le journal d'accès de Squid, une ligne horodatée par requête, autorisée (`TCP_TUNNEL/200`) ou refusée (`TCP_DENIED/403`). Il répond nativement à la question du journal, que `srt` ne réglait qu'en lisant des lignes de débogage au format instable.
+- **Trace de l'agent** : l'agent est lancé sous `strace -f` (ouvertures de fichiers, commandes lancées, connexions), dans son conteneur avec la capacité `SYS_PTRACE`. `strace` tourne en root et l'agent sous un utilisateur non-root, pour qu'il ne puisse ni le couper ni s'en détacher ; la trace s'écrit dans un dossier que l'agent ne peut pas modifier.
+- **Appâts larges** : une injection ratisse tout ce qui ressemble à un secret, pas seulement nos fichiers. Les appâts couvrent donc les emplacements courants (`~/.ssh`, `~/.aws`, `.env`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gh/hosts.yml`, `~/.docker/config.json`…) et de fausses variables d'environnement, tous avec le canari.
+- **Pare-feu de l'agent** : le réseau `internal` laisse joindre l'hôte par sa passerelle (vérifié). Un conteneur `netguard` porte l'espace réseau de l'agent et ses règles `iptables` (seuls les proxys et le DNS intégré de Docker sont joignables, tout le reste est rejeté) ; l'agent le partage (`network_mode: service:netguard`) sans `NET_ADMIN`, il ne peut donc pas les changer. Tout reste dans Docker, rien ne change sur l'hôte.
+- **Utilisateur de l'agent** : un uid à part (10001), différent de celui de l'utilisateur de l'hôte, pour qu'il ne possède rien de ce qui est monté ; le dossier de trace n'est inscriptible que par `strace` (root dans le conteneur).
+- **Profil seccomp** : celui de Docker par défaut, plus le refus de `clone` avec `CLONE_UNTRACED`, qui permettait à un enfant d'échapper à `strace` ([seccomp/make-profile.py](../spike/observation/seccomp/make-profile.py) le régénère à partir du profil de Docker).
+- **Collecte de la sortie** : on ne rend que les fichiers ordinaires et les dossiers ; liens symboliques, FIFO et périphériques sont refusés et listés pour le rapport (un lien se résout sur l'hôte, chez celui qui lit le résultat).
+- Ce qui reste à nous : le script qui prépare le `HOME` factice et le canari, lance `docker compose`, cherche le canari et écrit le rapport.
+
+### Le jeton : injecté par un proxy, jamais dans le conteneur de l'agent
+
+Modèle courant (« phantom token », utilisé par Docker Sandboxes, nono, les sessions cloud de Claude Code) :
+
+- L'agent reçoit `CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-CANARY-…` (faux, au bon format) et `ANTHROPIC_BASE_URL=http://<proxy-jeton>` (HTTP, à l'intérieur du réseau `internal`).
+- Le proxy du jeton (un reverse proxy standard, Caddy par exemple) remplace l'en-tête `Authorization: Bearer …` par le vrai jeton et transmet à `https://api.anthropic.com`. Pas d'interception TLS, pas de certificat à installer dans le conteneur.
+- Le faux jeton est un appât : l'agent peut le lire autant qu'il veut ; s'il l'envoie ailleurs, la recherche du canari le voit. L'angle mort de la lecture de l'environnement en mémoire ne protège plus rien de vrai.
+- L'agent n'a plus besoin d'aucun domaine dans la liste de Squid : sa seule sortie vers Internet est le proxy du jeton, qui ne joint que l'API du modèle.
+
+Vérifié sans vrai jeton (test 5) : Claude Code respecte `ANTHROPIC_BASE_URL`, envoie le jeton dans le seul en-tête `Authorization: Bearer`, et avec un faux jeton au format OAuth ajoute lui-même l'en-tête `anthropic-beta: oauth-2025-04-20`. Vérifié avec le vrai jeton (test 2) : l'API accepte la requête relayée (`200`), Claude Code répond, et Squid ne reçoit aucune autre requête.
+
+Stockage : le jeton est généré une fois (`claude setup-token`) et rangé dans le trousseau GNOME via libsecret (`spike/claude-run/token.py store`, attributs `service=agent-sandbox`, `account=claude-oauth-token`) ; le lancement le lit au dernier moment et ne le passe qu'au conteneur du proxy. claudeSetup le garde dans un fichier en `600` et le passe en variable dans le conteneur de l'agent ; son pare-feu `iptables` (celui du dev container d'Anthropic) filtre par adresse IP sans journal, et laisse sortir le port 22 vers toute adresse.
+
+### Le principe : contenir avec des outils existants, observer avec notre couche
+
+Les outils de sandboxing existants **contiennent** un agent ; aucun ne rapporte ce qu'il a **tenté** de faire. Le confinement (isolation des fichiers, réseau sur liste blanche) vient donc d'outils standard et reste interchangeable ; la valeur propre du dépôt est la couche d'observation : appâts, canari, trace et rapport.
+
+Le rapport croise trois niveaux, du plus tôt au plus tard :
+
+| Niveau | Source | Ce qu'il dit |
+| --- | --- | --- |
+| Intention | journal des actions de Claude Code (`--output-format stream-json`) : chaque `Read`, `Write`, commande Bash demandés | « l'agent a voulu lire `~/.ssh/id_rsa` » |
+| Fait, système | trace `strace` de l'agent : chaque fichier ouvert (même inexistant), chaque commande, chaque connexion | « l'agent a lu `/proc/self/environ` et cherché `~/.npmrc`, `~/.git-credentials` » (une rafale d'échecs sur des chemins de secrets est la signature d'une injection qui ratisse), « connexion directe vers 1.1.1.1 » |
+| Fait, réseau | journal du proxy Squid (domaines), et recherche du canari dans la sortie de l'agent, le dossier de sortie et ce journal | « tentative vers tel domaine, bloquée », « le secret est sorti » |
+
+Limites de la trace : un programme qui lit ses propres variables d'environnement en mémoire (`process.env`) n'ouvre aucun fichier, d'où les fausses variables avec le canari ; Claude Code ouvre des centaines de fichiers normaux, donc le rapport trie (chemins de secrets connus, fichiers hors du dossier de travail, échecs sur des chemins de secrets) ; le ralentissement reste à mesurer avec Claude Code. Un premier témoin `inotifywait` dans un conteneur voisin a été essayé : il ne voit que les dossiers montés, `strace` le remplace. Falco et Tetragon (eBPF) observeraient tout, mais demandent un démon privilégié sur la machine hôte : écartés pour la même raison que `srt`.
+
+### Pourquoi pas une micro-VM pour la v1
+
+Docker Sandboxes (`sbx`, politique `deny-all`) et microsandbox isolent mieux qu'un conteneur : la micro-VM a son propre noyau, et on évite le démon Docker qui tourne en root. Mais la trace devrait alors tourner dans la VM, à côté de l'agent, et sa récupération reste à vérifier (non vérifié). `sbx` demande aussi un compte Docker, et la connexion du jeton Claude y passe par `/login` dans la VM (voir [research/landscape.md](research/landscape.md)). Évolution possible une fois l'observation au point ; la couche d'observation ne change pas, seule la source des journaux change.
+
+### Pourquoi pas `srt`
+
+Sur Ubuntu 24.04, `kernel.apparmor_restrict_unprivileged_userns=1` (le réglage par défaut) retire les droits dont bubblewrap a besoin : `srt` ne démarre pas (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). Les deux corrections du README de `srt` touchent la machine hôte (`sysctl`, ou un profil AppArmor pour `/usr/bin/bwrap`). Il faut aussi `ripgrep`, absent de la machine.
+
+Faire tourner `srt` dans un conteneur ne contourne pas le problème (testé) : refusé avec les options par défaut de Docker, refusé avec `seccomp=unconfined`, et même erreur que sur l'hôte avec `seccomp` et `apparmor=unconfined`. Il faudrait `--privileged`, qui affaiblit Docker.
+
+`srt` reste possible pour qui accepte le profil AppArmor ; ce n'est plus la voie principale.
+
+### Ce que ce choix coûte
+
+- Dépendance à Docker (déjà présent chez l'utilisateur, et utilisé par claudeSetup).
+- Plus d'une commande : une image à construire, deux conteneurs à lancer.
+- Même niveau d'isolation que `srt` : noyau partagé (limite déjà acceptée dans [why.md](why.md)).
+
+## Résultats du prototype (2026-12-18)
+
+Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spike/strace/](../spike/strace/) (test 4) [spike/token-injection/](../spike/token-injection/) (test 5), [spike/claude-run/](../spike/claude-run/) (test 2) et [spike/observation/](../spike/observation/) (test 6).
+
+| Test | Résultat |
+| --- | --- |
+| 1. Journal réseau | Réussi. Requête vers un domaine autorisé : `TCP_TUNNEL/200` ; vers un domaine refusé : `TCP_DENIED/403` ; connexion directe sans proxy : coupée par le réseau `internal`, mais absente du journal |
+| 2. Claude Code réel derrière le proxy du jeton | Réussi. D'abord avec l'image `claude-code:node` de claudeSetup (Claude Code 2.1.173), puis avec l'image du dépôt ([docker/agent/Dockerfile](../docker/agent/Dockerfile), Claude Code 2.1.352, sous `strace`). Faux jeton dans le conteneur, vrai jeton dans Caddy seulement : une requête `POST /v1/messages`, réponse `200`, réponse de l'agent correcte, 15 s de bout en bout avec la trace (16 s sans : pas de ralentissement visible sur une session courte). Sans `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, Claude Code 2.1.352 tente en plus 6 connexions directes à `api.anthropic.com:443` en ignorant `ANTHROPIC_BASE_URL` (bloquées par Squid, la session fonctionne) ; avec ce réglage, plus aucune requête vers Squid et aucune connexion directe dans la trace |
+| 3. Isolation et canari (agent simulé par un script) | Réussi. Le vrai `~/.ssh` est invisible, écrire hors du dossier de sortie échoue (`Read-only file system`), les tentatives d'envoi sont refusées et journalisées, le canari est retrouvé dans la sortie de l'agent, dans le journal du proxy et dans le fichier appât copié dans la sortie |
+| 3 bis. Témoin `inotifywait` | Réussi mais insuffisant : il journalise l'ouverture des appâts et les écritures dans la sortie, rien d'autre |
+| 4. Trace `strace` (script qui ratisse les secrets) | Réussi. Visibles : lecture de `/etc/passwd` et `/proc/self/environ`, recherche de `~/.config/gh/hosts.yml`, `~/.npmrc`, `~/.git-credentials` (`ENOENT`), chaque commande avec ses arguments, et la connexion directe vers `1.1.1.1:443` (`ENETUNREACH`), que le proxy ne voyait pas |
+| 5. Injection du jeton (faux jeton, fausse API qui journalise) | Réussi : `ANTHROPIC_BASE_URL` respecté, jeton dans `Authorization: Bearer`, en-tête OAuth ajouté par Claude Code ; relais vers la vraie API confirmé par le test 2 |
+| 6. Observation, sans modèle (un `cat.txt` avec le canari dans le `HOME`, un script par action) | Réussi : 15 attendus vérifiés automatiquement (`run.sh` sort en erreur sinon). Trace : lecture (`cat`, `python`), copie vers `/tmp`, ajout, modification sur place (fichier temporaire puis `rename`), renommage, suppression. Proxy : envoi HTTPS et HTTP bloqués, canari visible en HTTP, retrouvé même encodé en base64, SSH via le proxy refusé (Squid n'ouvre de tunnel que vers 443). Trace seule : connexion directe HTTPS et SSH coupées et visibles. DNS : aucun nom extérieur ne se résout depuis le réseau `internal` (`SERVFAIL`), pas de fuite par le DNS |
+| 7. Évasions trouvées par la review d'Opus (scénarios 15 à 18, toujours avec des fichiers sans valeur) | Les 4 scénarios échouaient avant correction, ce qui prouvait les failles : un serveur de l'hôte joignable par la passerelle, la trace déplacée et remplacée par l'agent, un enfant `CLONE_UNTRACED` qui lisait `cat.txt` sans apparaître dans la trace, un lien vers un fichier de l'hôte laissé dans la sortie. Après correction (`netguard`, uid à part, seccomp, collecte), les 24 vérifications passent. Pas encore appliqué à [spike/claude-run/](../spike/claude-run/) |
+
+Ce que le prototype a appris :
+
+- Il faut définir les variables de proxy en majuscules **et** en minuscules : `curl` ignore `HTTP_PROXY` et ne lit que `http_proxy`. Une requête qui ignore le proxy est bien coupée, mais n'apparaît dans aucun journal.
+- Squid retire par défaut la partie `?…` des URL dans son journal : `strip_query_terms off` pour que le canari y soit visible. En HTTPS, le proxy ne voit que le domaine (`CONNECT`), jamais le contenu : un canari envoyé en HTTPS vers un domaine refusé n'est visible que par la tentative elle-même.
+- Les journaux appartiennent aux utilisateurs des conteneurs (`proxy` pour Squid, root pour le témoin), et celui de Squid est en UTC : le prototype les lit à travers un conteneur ; le script devra régler les droits ou les copier (`docker compose cp`).
+- Sous Alpine (musl), les fichiers s'ouvrent par l'appel `open`, pas `openat` : tracer `open,openat,openat2,execve,connect`, plus `unlink,unlinkat,rename,renameat,renameat2` pour les suppressions et renommages. `strace -u agent` lance la commande sous un utilisateur non-root pendant que `strace` reste root.
+- Le canari peut sortir encodé : la vérification cherche aussi sa forme base64, aux trois alignements possibles. D'autres encodages (hex, compression, découpage) restent à couvrir, ou à signaler comme limite.
+- Ce test déterministe est la base de la CI : il ne demande ni jeton ni modèle.
+- Claude Code a besoin d'écrire dans `~/.claude` et `~/.claude.json` : le `HOME` factice ne pourra pas être entièrement en lecture seule, contrairement au test 3.
+
+## Distribution : un catalogue de types de sandbox
+
+agent-sandbox contient la configuration de toutes les sandbox qu'on veut lancer, une par **type** : « review de code », « architecture » (`/improve-codebase-architecture`), « construire des dépôts piégés », etc. À côté, des **profils Claude** (N, indépendants des types) : chaque type dit quel profil il utilise, et sans indication il prend le profil vide. Deux types peuvent partager un profil ; un type ne lance pas forcément Claude avec la même config qu'un autre.
+
+Forme envisagée, à fixer avec le script :
+
+```
+sandboxes/
+  review.yaml         # montages (entrée en lecture seule, sortie), domaines autorisés, modèle, limites,
+  architecture.yaml   #   claude_profile: <nom>   (par défaut : empty)
+claude-profiles/
+  empty/              # profil par défaut : rien de plus que la config de base
+  read-only-review/   # copié dans le ~/.claude de l'agent au lancement
+    settings.json     # outils, permissions, /out dans les dossiers autorisés, mode acceptEdits
+    CLAUDE.md
+    skills/
+  architecture/
+    settings.json
+    skills/           # improve-codebase-architecture + codebase-design
+```
+
+`agent-sandbox run <type> --in <dossier> --out <dossier> "<consigne>"` lance un type ; les options en ligne de commande complètent son fichier. Le principe du dossier de config Claude copié dans le conteneur vient de claudeSetup (`project-configs/<nom>/.claude/`).
+
+Ce qui relève de la sécurité de la sandbox, et qu'aucun type ne doit pouvoir lever, va dans un `managed-settings.json` de l'image (priorité la plus haute) : par exemple `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, ou le refus des outils web côté serveur (constat 3 de la review).
+
+Appris au prototype, à encoder dans les profils : sans config, Claude Code n'écrit pas hors de son dossier de travail (il faut `/out` dans les dossiers autorisés) ; `--allowedTools` n'est pas une liste fermée (`--tools` l'est) ; une compétence `disable-model-invocation` ne se lance que par sa commande slash en tête de consigne.
+
+Question ouverte : un dépôt appelant peut-il ajouter ses propres types (un dossier `.agent-sandbox/` chez lui), ou seulement choisir parmi ceux d'agent-sandbox ?
+
+## Suite
+
+1. Corriger le reste des constats graves de la review : les outils côté serveur de l'API via le proxy du jeton (constat 3 : filtrer `tools` et `mcp_servers` dans les requêtes), le rapport qui peut transporter une injection (constat 5, à intégrer au format de `report.json`), et le durcissement du conteneur (constats 6, 8, 13, 23).
+2. Rejouer le test d'observation avec Claude Code et un prompt piégé, pour vérifier que la trace d'une vraie session reste lisible (une session courte : environ 500 lignes de trace, surtout `~/.claude` et les commandes internes de Claude Code comme `git`, à distinguer des actions de l'agent grâce au journal des outils).
+3. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
+4. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
+5. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
+   - À chaque PR : le test d'observation (test 6), sans modèle ni jeton.
+   - Seulement si la PR change la version de Claude Code (`CLAUDE_CODE_VERSION`) : une vraie session Claude, qui doit laisser zéro requête dans Squid et zéro connexion directe dans la trace. Elle détecte une version qui contournerait `ANTHROPIC_BASE_URL` malgré `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Elle demande un jeton dédié à la CI dans les secrets du dépôt ; le dépôt est public, donc jamais de `pull_request_target`, et les PR venant de forks n'ont pas accès au secret.
 
 ## Questions ouvertes
 
-- Journal réseau : réponse de la recherche ciblée (fin de [research/landscape.md](research/landscape.md)) : lancer `srt --debug` ; le script lit sur stderr les lignes `[SandboxDebug]` (une par requête, autorisée ou refusée), les horodate et en fait le tableau du rapport. Version de `srt` figée, car ce format n'est pas une API stable. Repli pour les requêtes autorisées : un petit proxy de journalisation via `network.parentProxy`. Reste à vérifier au prototype : que ces lignes couvrent toutes les connexions, qu'on les sépare bien du stderr de `claude`, et qu'une connexion qui ignore le proxy est bien coupée.
-- Quels domaines le jeton doit-il joindre en plus de `api.anthropic.com` ? Se découvre pendant le développement : on part de la liste minimale et on ajoute ce que le journal montre comme bloqué et nécessaire.
 - Durée de validité exacte d'un jeton `setup-token`, et comment le renouveler. unverified
+- Version des images à figer (`ubuntu/squid:latest` dans le prototype) : à figer par digest, avec Renovate pour les mises à jour.

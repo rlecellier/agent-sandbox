@@ -1,6 +1,6 @@
 # Pourquoi agent-sandbox
 
-> Statut : recherché. L'outil est choisi ([research/landscape.md](research/landscape.md)) ; rien n'est encore construit.
+> Statut : prototypé. Voir [how.md](how.md) pour le choix d'outil et les résultats du prototype.
 
 ## Le problème
 
@@ -20,4 +20,4 @@ Un bac à sable local tourne sur la machine qu'il protège. Il réduit ce qu'un 
 
 ## Pourquoi un outil existant
 
-On ne réinvente pas la roue : on choisit un outil de sandboxing d'agents existant et on le configure. Il n'existe pas de spécification commune ; `srt` (sandbox-runtime d'Anthropic) est l'outil le plus utilisé, car c'est le moteur du bac à sable de Claude Code.
+On ne réinvente pas la roue : on choisit un outil de sandboxing d'agents existant et on le configure. Il n'existe pas de spécification commune ; `srt` (sandbox-runtime d'Anthropic) est l'outil le plus utilisé, car c'est le moteur du bac à sable de Claude Code. Le prototype l'a remplacé par Docker et un proxy à liste blanche, pour ne rien modifier sur la machine hôte ([how.md](how.md)).
