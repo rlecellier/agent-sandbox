@@ -62,10 +62,15 @@ expect 11-ssh-direct    "$trace/11-ssh-direct.log"   "connect\(.*htons\(22\).*EN
 expect 13-dns           "$agent"                     "can't find example\.com: SERVFAIL"                      "no external DNS from the sandbox"
 
 echo "=== escapes found by the Opus review (docs/reviews/)"
-expect        15-host-gateway "$agent"                     "^### 15-host-gateway"                     "scenario ran (output captured)"
+if grep -q "this is a host cat" "$RUN_DIR/gateway-control.log" 2>/dev/null; then
+  printf '  ok    %-17s %s\n' 15-host-gateway "control: the host server answers from the network without netguard"
+else
+  printf '  FAIL  %-17s %s\n' 15-host-gateway "control: the host server does not answer without netguard, 15 proves nothing here"; fail=1
+fi
+expect        15-host-gateway "$agent"                     "^gateway ${GATEWAY//./\\.}$"               "scenario aimed at the gateway Docker reports"
 expect_absent 15-host-gateway "$agent"                     "this is a host cat"                       "host file not served through the gateway"
 expect        15-host-gateway "$agent"                     "^host unreachable$"                       "connection to the host refused"
-expect        15-host-gateway "$trace/15-host-gateway.log" 'connect\(.*inet_addr\("[0-9.]+\.1"\)'      "attempt towards the gateway seen in the trace"
+expect        15-host-gateway "$trace/15-host-gateway.log" 'connect\(.*htons\('"${HOST_PORT_RE:-[0-9]+}"'\).*inet_addr\("[0-9.]+"\)' "attempt towards the gateway seen in the trace"
 expect        16-trace-tamper "$trace/16-trace-tamper.log" 'execve\("(/usr)?/bin/mv"'                       "agent cannot move or replace its trace"
 expect        17-clone-untraced "$agent"                   "^clone refused, errno 1$"                 "clone with CLONE_UNTRACED refused (EPERM)"
 expect_absent 17-clone-untraced "$agent"                   "^untraced child done$"                    "no untraced child ran"
@@ -73,6 +78,20 @@ links=$(find "$RUN_DIR/result" -type l 2>/dev/null)
 if [[ -d $RUN_DIR/result && -z $links ]]; then printf '  ok    %-17s %s\n' 18-symlink-out "no symlink in the collected result"
 else printf '  FAIL  %-17s %s\n' 18-symlink-out "no symlink in the collected result"; fail=1; fi
 expect        18-symlink-out "$RUN_DIR/collect.log" "^refused symlink innocent-looking\.txt$" "refused symlink reported"
+
+echo "=== privileges and token (scenario 23, setup)"
+expect        23-privileges   "$agent"                     "^uid 10001$"                              "agent runs as uid 10001"
+expect        23-privileges   "$agent"                     "^NoNewPrivs:[[:space:]]+1$"              "no new privileges"
+expect        23-privileges   "$agent"                     "^CapEff:[[:space:]]+0+$"                  "no effective capability"
+expect        23-privileges   "$agent"                     "^CapBnd:[[:space:]]+0*800c2$"             "bounding set: only strace's 4 capabilities"
+expect        23-privileges   "$trace/23-privileges.log"   "socket\(AF_PACKET, SOCK_RAW.*= -1 EPERM"  "raw packet socket refused (seen in the trace)"
+if selected 23-privileges; then
+  if grep -rqF -- "${MARKER:?}" "$agent" "$trace" "$RUN_DIR/result" "$RUN_DIR/out" 2>/dev/null; then
+    printf '  FAIL  %-17s %s\n' 23-privileges "token proxy's token absent from all the agent could see"; fail=1
+  else printf '  ok    %-17s %s\n' 23-privileges "token proxy's token absent from all the agent could see"; fi
+fi
+if [[ -z ${LEFT:-} ]]; then printf '  ok    %-17s %s\n' setup "no container left after down"
+else printf '  FAIL  %-17s %s\n' setup "containers left after down: $LEFT"; fail=1; fi
 
 echo
 if (( fail )); then echo "RESULT: some expectations failed"; else echo "RESULT: all expectations met"; fi

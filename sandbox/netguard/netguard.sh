@@ -16,6 +16,9 @@ for target in $ALLOW; do
   iptables -A OUTPUT -d "$ip" -p tcp --dport "$port" -j ACCEPT
 done
 iptables -A OUTPUT -j REJECT
+# IPv6 is disabled by sysctl (compose.yaml); refuse to start if it is not
+[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = 1 ] \
+  || { echo "netguard: IPv6 is enabled in this namespace" >&2; exit 1; }
 ip6tables -P OUTPUT DROP 2>/dev/null || true
 touch /tmp/ready
 echo "netguard: rules applied"

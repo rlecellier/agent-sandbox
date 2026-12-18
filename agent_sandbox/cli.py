@@ -65,6 +65,10 @@ def main(argv=None) -> int:
         print(f"agent-sandbox: {e}", file=sys.stderr)
         return USAGE_ERROR
 
+    if os.getuid() == run_mod.AGENT_UID:
+        print(f"agent-sandbox: refused: the host user has the agent's uid ({run_mod.AGENT_UID}); "
+              "the agent would own the trace dir", file=sys.stderr)
+        return USAGE_ERROR
     run_id = run_mod.new_run_id()
     out_dir = os.path.realpath(args.out_dir or os.path.join("agent-sandbox-out", run_id))
     if os.path.exists(out_dir) and (not os.path.isdir(out_dir) or os.listdir(out_dir)):

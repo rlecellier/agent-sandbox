@@ -43,6 +43,11 @@ services:
     cap_add: [NET_ADMIN, NET_RAW]
     environment:
       ALLOW: proxy:3128 tokenproxy:8080
+    # IPv6 off in the namespace the agent shares, whatever the daemon's defaults:
+    # netguard's rules are IPv4 (ip6tables only adds a DROP policy on top).
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
     networks: [sandbox]
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]

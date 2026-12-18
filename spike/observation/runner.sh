@@ -10,6 +10,6 @@ for s in /scenarios/*.sh; do
   fi
   echo "### $name"
   strace -f -qq -tt -y -u agent -o "/trace/$name.log" -e signal=none \
-    -e trace=open,openat,openat2,execve,connect,unlink,unlinkat,rename,renameat,renameat2,link,linkat \
+    -e trace=open,openat,openat2,creat,execve,execveat,connect,socket,unlink,unlinkat,rename,renameat,renameat2,link,linkat \
     sh "$s" 2>&1
 done

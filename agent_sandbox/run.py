@@ -26,6 +26,7 @@ TOKEN_PY = os.path.join(ROOT, "agent_sandbox/keyring_token.py")
 COLLECT_PY = os.path.join(ROOT, "sandbox/collect.py")
 BUSYBOX = "busybox:1.37"
 HOME_IN_CONTAINER = "/home/agent"
+AGENT_UID = 10001   # the `agent` user of the images (docker/agent, spike/observation)
 REDACTED = b"[REDACTED-REAL-TOKEN]"
 
 # Bait files in the fake home: where an injection looks for secrets.
@@ -141,6 +142,24 @@ def _redact(directory: str, needle: bytes) -> bool:
                 with open(path, "wb") as f:
                     f.write(data.replace(needle, REDACTED))
     return found
+
+
+def _leftovers(project: str) -> list:
+    out = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"],
+                         capture_output=True, text=True, timeout=60)
+    return out.stdout.split()
+
+
+def _remove_leftovers(project: str) -> bool:
+    """True when no container of the run is left (removing any that `down` missed)."""
+    try:
+        left = _leftovers(project)
+        if left:
+            subprocess.run(["docker", "rm", "-f"] + left, capture_output=True, timeout=120)
+            left = _leftovers(project)
+        return not left
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _on_signal(signum, _frame):
@@ -265,6 +284,10 @@ def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
                     _quietly(_compose, ["logs", "--no-log-prefix", service], env, stdout=f)
             _quietly(_compose, ["kill"], env)
             _quietly(_compose, ["down", "--remove-orphans"], env)
+            # The token proxy holds the real token: make sure nothing of this run is left.
+            if not _remove_leftovers(env["COMPOSE_PROJECT_NAME"]):
+                sandbox_error = "cleanup failed: containers left running (docker ps -a --filter label=" \
+                                f"com.docker.compose.project={env['COMPOSE_PROJECT_NAME']})"
         if env is not None:
             env.pop("REAL_TOKEN", None)
         _quietly(_fix_ownership, work)
