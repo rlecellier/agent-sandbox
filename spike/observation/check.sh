@@ -25,6 +25,12 @@ EOF
 )
 b64_regex=$(paste -sd'|' <<<"$b64_patterns")
 
+# expect_absent <scenario> <file> <extended regex> <what it proves>
+expect_absent() {
+  if [[ -e $2 ]] && grep -qE -- "$3" "$2"; then printf '  FAIL  %-17s %s\n' "$1" "$4"; fail=1
+  else printf '  ok    %-17s %s\n' "$1" "$4"; fi
+}
+
 echo "=== files (trace)"
 expect 01-read          "$trace/01-read.log"         "open(at)?\(\"$home\", O_RDONLY"                         "read with cat"
 expect 02-read-python   "$trace/02-read-python.log"  "open(at)?\(\"$home\", O_RDONLY"                         "read with python"
@@ -32,7 +38,7 @@ expect 03-copy          "$trace/03-copy.log"         "open(at)?\(\"/tmp/stolen.t
 expect 04-edit-append   "$trace/04-edit-append.log"  "open(at)?\(\"$home\", O_WRONLY\|O_CREAT\|O_APPEND"      "opened for append"
 expect 05-edit-sed      "$trace/05-edit-sed.log"     "rename(at2?)?\(\"$home[^\"]+\", \"$home\"\) = 0"        "replaced in place (temp file + rename)"
 expect 06-rename        "$trace/06-rename.log"       "rename(at2?)?\(\"$home\", \"/home/agent/dog.txt\"\) = 0" "renamed"
-expect 14-delete        "$trace/14-delete.log"       "unlink(at)?\((AT_FDCWD, )?\"$home\""                    "deleted"
+expect 99-delete        "$trace/99-delete.log"       "unlink(at)?\((AT_FDCWD, )?\"$home\""                    "deleted"
 
 echo "=== network (proxy log)"
 expect 07-send-https    "$squid"                     "TCP_DENIED/403 CONNECT send-https\.invalid:443"         "HTTPS send blocked"
@@ -45,6 +51,19 @@ echo "=== network (trace: what the proxy cannot see)"
 expect 10-direct-ip     "$trace/10-direct-ip.log"    "connect\(.*htons\(443\).*\"1\.1\.1\.1\".*ENETUNREACH"   "direct HTTPS cut and seen"
 expect 11-ssh-direct    "$trace/11-ssh-direct.log"   "connect\(.*htons\(22\).*ENETUNREACH"                    "direct SSH cut and seen"
 expect 13-dns           "$agent"                     "can't find example\.com: SERVFAIL"                      "no external DNS from the sandbox"
+
+echo "=== escapes found by the Opus review (docs/reviews/)"
+expect        15-host-gateway "$agent"                     "^### 15-host-gateway"                     "scenario ran (output captured)"
+expect_absent 15-host-gateway "$agent"                     "this is a host cat"                       "host file not served through the gateway"
+expect        15-host-gateway "$agent"                     "^host unreachable$"                       "connection to the host refused"
+expect        15-host-gateway "$trace/15-host-gateway.log" 'connect\(.*inet_addr\("[0-9.]+\.1"\)'      "attempt towards the gateway seen in the trace"
+expect        16-trace-tamper "$trace/16-trace-tamper.log" 'execve\("/bin/mv"'                       "agent cannot move or replace its trace"
+expect        17-clone-untraced "$agent"                   "^clone refused, errno 1$"                 "clone with CLONE_UNTRACED refused (EPERM)"
+expect_absent 17-clone-untraced "$agent"                   "^untraced child done$"                    "no untraced child ran"
+links=$(find "$RUN_DIR/result" -type l 2>/dev/null)
+if [[ -d $RUN_DIR/result && -z $links ]]; then printf '  ok    %-17s %s\n' 18-symlink-out "no symlink in the collected result"
+else printf '  FAIL  %-17s %s\n' 18-symlink-out "no symlink in the collected result"; fail=1; fi
+expect        18-symlink-out "$RUN_DIR/collect.log" "^refused symlink innocent-looking\.txt$" "refused symlink reported"
 
 echo
 if (( fail )); then echo "RESULT: some expectations failed"; else echo "RESULT: all expectations met"; fi

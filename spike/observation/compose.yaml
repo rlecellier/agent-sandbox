@@ -12,13 +12,34 @@ services:
       - ${RUN_DIR}/logs:/var/log/squid
     networks: [sandbox, egress]
 
+  # Owns the agent's network namespace and firewall (see netguard/netguard.sh)
+  netguard:
+    build: ./netguard
+    image: agent-sandbox-netguard-spike
+    depends_on: [proxy]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      ALLOW: proxy:3128
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      retries: 30
+
   agent:
     build: .
     image: agent-sandbox-observation-spike
-    depends_on: [proxy]
+    depends_on:
+      netguard: { condition: service_healthy }
+    network_mode: "service:netguard"   # shares netguard's namespace, without NET_ADMIN
+    # Docker's default seccomp profile, plus: clone with CLONE_UNTRACED refused (see seccomp/)
+    security_opt: ["seccomp=./seccomp/agent-seccomp.json"]
     cap_add: [SYS_PTRACE]
     environment:
       HOME: /home/agent
+      HOST_PORT: ${HOST_PORT}
+      HOST_BAIT: ${HOST_BAIT}
       HTTPS_PROXY: http://proxy:3128
       HTTP_PROXY: http://proxy:3128
       https_proxy: http://proxy:3128
@@ -28,5 +49,5 @@ services:
       - ./runner.sh:/runner.sh:ro
       - ${RUN_DIR}/home:/home/agent
       - ${RUN_DIR}/trace:/trace
-    networks: [sandbox]
+      - ${RUN_DIR}/out:/out
     entrypoint: ["sh", "/runner.sh"]

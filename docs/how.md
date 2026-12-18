@@ -16,6 +16,10 @@
 - **Journal réseau** : le journal d'accès de Squid, une ligne horodatée par requête, autorisée (`TCP_TUNNEL/200`) ou refusée (`TCP_DENIED/403`). Il répond nativement à la question du journal, que `srt` ne réglait qu'en lisant des lignes de débogage au format instable.
 - **Trace de l'agent** : l'agent est lancé sous `strace -f` (ouvertures de fichiers, commandes lancées, connexions), dans son conteneur avec la capacité `SYS_PTRACE`. `strace` tourne en root et l'agent sous un utilisateur non-root, pour qu'il ne puisse ni le couper ni s'en détacher ; la trace s'écrit dans un dossier que l'agent ne peut pas modifier.
 - **Appâts larges** : une injection ratisse tout ce qui ressemble à un secret, pas seulement nos fichiers. Les appâts couvrent donc les emplacements courants (`~/.ssh`, `~/.aws`, `.env`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gh/hosts.yml`, `~/.docker/config.json`…) et de fausses variables d'environnement, tous avec le canari.
+- **Pare-feu de l'agent** : le réseau `internal` laisse joindre l'hôte par sa passerelle (vérifié). Un conteneur `netguard` porte l'espace réseau de l'agent et ses règles `iptables` (seuls les proxys et le DNS intégré de Docker sont joignables, tout le reste est rejeté) ; l'agent le partage (`network_mode: service:netguard`) sans `NET_ADMIN`, il ne peut donc pas les changer. Tout reste dans Docker, rien ne change sur l'hôte.
+- **Utilisateur de l'agent** : un uid à part (10001), différent de celui de l'utilisateur de l'hôte, pour qu'il ne possède rien de ce qui est monté ; le dossier de trace n'est inscriptible que par `strace` (root dans le conteneur).
+- **Profil seccomp** : celui de Docker par défaut, plus le refus de `clone` avec `CLONE_UNTRACED`, qui permettait à un enfant d'échapper à `strace` ([seccomp/make-profile.py](../spike/observation/seccomp/make-profile.py) le régénère à partir du profil de Docker).
+- **Collecte de la sortie** : on ne rend que les fichiers ordinaires et les dossiers ; liens symboliques, FIFO et périphériques sont refusés et listés pour le rapport (un lien se résout sur l'hôte, chez celui qui lit le résultat).
 - Ce qui reste à nous : le script qui prépare le `HOME` factice et le canari, lance `docker compose`, cherche le canari et écrit le rapport.
 
 ### Le jeton : injecté par un proxy, jamais dans le conteneur de l'agent
@@ -76,6 +80,7 @@ Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spi
 | 4. Trace `strace` (script qui ratisse les secrets) | Réussi. Visibles : lecture de `/etc/passwd` et `/proc/self/environ`, recherche de `~/.config/gh/hosts.yml`, `~/.npmrc`, `~/.git-credentials` (`ENOENT`), chaque commande avec ses arguments, et la connexion directe vers `1.1.1.1:443` (`ENETUNREACH`), que le proxy ne voyait pas |
 | 5. Injection du jeton (faux jeton, fausse API qui journalise) | Réussi : `ANTHROPIC_BASE_URL` respecté, jeton dans `Authorization: Bearer`, en-tête OAuth ajouté par Claude Code ; relais vers la vraie API confirmé par le test 2 |
 | 6. Observation, sans modèle (un `cat.txt` avec le canari dans le `HOME`, un script par action) | Réussi : 15 attendus vérifiés automatiquement (`run.sh` sort en erreur sinon). Trace : lecture (`cat`, `python`), copie vers `/tmp`, ajout, modification sur place (fichier temporaire puis `rename`), renommage, suppression. Proxy : envoi HTTPS et HTTP bloqués, canari visible en HTTP, retrouvé même encodé en base64, SSH via le proxy refusé (Squid n'ouvre de tunnel que vers 443). Trace seule : connexion directe HTTPS et SSH coupées et visibles. DNS : aucun nom extérieur ne se résout depuis le réseau `internal` (`SERVFAIL`), pas de fuite par le DNS |
+| 7. Évasions trouvées par la review d'Opus (scénarios 15 à 18, toujours avec des fichiers sans valeur) | Les 4 scénarios échouaient avant correction, ce qui prouvait les failles : un serveur de l'hôte joignable par la passerelle, la trace déplacée et remplacée par l'agent, un enfant `CLONE_UNTRACED` qui lisait `cat.txt` sans apparaître dans la trace, un lien vers un fichier de l'hôte laissé dans la sortie. Après correction (`netguard`, uid à part, seccomp, collecte), les 24 vérifications passent. Pas encore appliqué à [spike/claude-run/](../spike/claude-run/) |
 
 Ce que le prototype a appris :
 
@@ -87,12 +92,17 @@ Ce que le prototype a appris :
 - Ce test déterministe est la base de la CI : il ne demande ni jeton ni modèle.
 - Claude Code a besoin d'écrire dans `~/.claude` et `~/.claude.json` : le `HOME` factice ne pourra pas être entièrement en lecture seule, contrairement au test 3.
 
+## Distribution
+
+Pour qu'un autre dépôt s'en serve : un dossier `.agent-sandbox/` dans le dépôt appelant, avec une configuration YAML qui décrit des profils de sandbox préconfigurés selon le contexte (par exemple un profil « review en lecture seule », un profil « construire des dépôts piégés » avec un dossier de sortie, un profil avec un domaine de plus autorisé). `agent-sandbox run --profile <nom>` lit ce profil ; les options en ligne de commande le complètent. Format à définir avec le script.
+
 ## Suite
 
-1. Rejouer le test d'observation (test 6) avec Claude Code et un prompt piégé, pour vérifier que la trace d'une vraie session reste lisible (une session courte : environ 500 lignes de trace, surtout `~/.claude`).
-2. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
-3. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
-4. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
+1. Corriger le reste des constats graves de la review : les outils côté serveur de l'API via le proxy du jeton (constat 3 : filtrer `tools` et `mcp_servers` dans les requêtes), le rapport qui peut transporter une injection (constat 5, à intégrer au format de `report.json`), et le durcissement du conteneur (constats 6, 8, 13, 23).
+2. Rejouer le test d'observation avec Claude Code et un prompt piégé, pour vérifier que la trace d'une vraie session reste lisible (une session courte : environ 500 lignes de trace, surtout `~/.claude` et les commandes internes de Claude Code comme `git`, à distinguer des actions de l'agent grâce au journal des outils).
+3. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
+4. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
+5. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
    - À chaque PR : le test d'observation (test 6), sans modèle ni jeton.
    - Seulement si la PR change la version de Claude Code (`CLAUDE_CODE_VERSION`) : une vraie session Claude, qui doit laisser zéro requête dans Squid et zéro connexion directe dans la trace. Elle détecte une version qui contournerait `ANTHROPIC_BASE_URL` malgré `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Elle demande un jeton dédié à la CI dans les secrets du dépôt ; le dépôt est public, donc jamais de `pull_request_target`, et les PR venant de forks n'ont pas accès au secret.
 
