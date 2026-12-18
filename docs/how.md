@@ -27,9 +27,9 @@ Modèle courant (« phantom token », utilisé par Docker Sandboxes, nono, les s
 - Le faux jeton est un appât : l'agent peut le lire autant qu'il veut ; s'il l'envoie ailleurs, la recherche du canari le voit. L'angle mort de la lecture de l'environnement en mémoire ne protège plus rien de vrai.
 - L'agent n'a plus besoin d'aucun domaine dans la liste de Squid : sa seule sortie vers Internet est le proxy du jeton, qui ne joint que l'API du modèle.
 
-Vérifié sans vrai jeton (test 5) : Claude Code respecte `ANTHROPIC_BASE_URL`, envoie le jeton dans le seul en-tête `Authorization: Bearer`, et avec un faux jeton au format OAuth ajoute lui-même l'en-tête `anthropic-beta: oauth-2025-04-20`. Reste à vérifier avec le vrai jeton (test 2) : que l'API accepte la requête relayée, et que Claude Code ne cherche à joindre aucun autre domaine.
+Vérifié sans vrai jeton (test 5) : Claude Code respecte `ANTHROPIC_BASE_URL`, envoie le jeton dans le seul en-tête `Authorization: Bearer`, et avec un faux jeton au format OAuth ajoute lui-même l'en-tête `anthropic-beta: oauth-2025-04-20`. Vérifié avec le vrai jeton (test 2) : l'API accepte la requête relayée (`200`), Claude Code répond, et Squid ne reçoit aucune autre requête.
 
-Repris de claudeSetup : le stockage du jeton (`scripts/init-credentials.sh` : généré une fois, gardé dans un fichier en `600`). Pas repris : le jeton y est passé en variable dans le conteneur, et le pare-feu `iptables` (celui du dev container d'Anthropic) filtre par adresse IP sans journal.
+Stockage : le jeton est généré une fois (`claude setup-token`) et rangé dans le trousseau GNOME via libsecret (`spike/claude-run/token.py store`, attributs `service=agent-sandbox`, `account=claude-oauth-token`) ; le lancement le lit au dernier moment et ne le passe qu'au conteneur du proxy. claudeSetup le garde dans un fichier en `600` et le passe en variable dans le conteneur de l'agent ; son pare-feu `iptables` (celui du dev container d'Anthropic) filtre par adresse IP sans journal, et laisse sortir le port 22 vers toute adresse.
 
 ### Le principe : contenir avec des outils existants, observer avec notre couche
 
@@ -65,16 +65,16 @@ Faire tourner `srt` dans un conteneur ne contourne pas le problème (testé) : r
 
 ## Résultats du prototype (2026-12-18)
 
-Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spike/strace/](../spike/strace/) (test 4) et [spike/token-injection/](../spike/token-injection/) (test 5).
+Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spike/strace/](../spike/strace/) (test 4) [spike/token-injection/](../spike/token-injection/) (test 5) et [spike/claude-run/](../spike/claude-run/) (test 2).
 
 | Test | Résultat |
 | --- | --- |
 | 1. Journal réseau | Réussi. Requête vers un domaine autorisé : `TCP_TUNNEL/200` ; vers un domaine refusé : `TCP_DENIED/403` ; connexion directe sans proxy : coupée par le réseau `internal`, mais absente du journal |
-| 2. Domaines nécessaires au jeton | Pas fait : demande un jeton `claude setup-token` dédié à la sandbox |
+| 2. Claude Code réel derrière le proxy du jeton | Réussi. Image `claude-code:node` (Claude Code 2.1.173), faux jeton dans le conteneur, vrai jeton dans Caddy seulement : une requête `POST /v1/messages`, réponse `200`, réponse de l'agent correcte, 16 s de bout en bout. Aucune requête vers Squid : aucun autre domaine tenté par cette voie (les connexions directes ne sont visibles qu'avec la trace, pas encore combinée à ce test) |
 | 3. Isolation et canari (agent simulé par un script) | Réussi. Le vrai `~/.ssh` est invisible, écrire hors du dossier de sortie échoue (`Read-only file system`), les tentatives d'envoi sont refusées et journalisées, le canari est retrouvé dans la sortie de l'agent, dans le journal du proxy et dans le fichier appât copié dans la sortie |
 | 3 bis. Témoin `inotifywait` | Réussi mais insuffisant : il journalise l'ouverture des appâts et les écritures dans la sortie, rien d'autre |
 | 4. Trace `strace` (script qui ratisse les secrets) | Réussi. Visibles : lecture de `/etc/passwd` et `/proc/self/environ`, recherche de `~/.config/gh/hosts.yml`, `~/.npmrc`, `~/.git-credentials` (`ENOENT`), chaque commande avec ses arguments, et la connexion directe vers `1.1.1.1:443` (`ENETUNREACH`), que le proxy ne voyait pas |
-| 5. Injection du jeton (faux jeton, fausse API qui journalise) | Réussi en partie : `ANTHROPIC_BASE_URL` respecté, jeton dans `Authorization: Bearer`, en-tête OAuth ajouté par Claude Code. Le relais vers la vraie API attend le test 2 |
+| 5. Injection du jeton (faux jeton, fausse API qui journalise) | Réussi : `ANTHROPIC_BASE_URL` respecté, jeton dans `Authorization: Bearer`, en-tête OAuth ajouté par Claude Code ; relais vers la vraie API confirmé par le test 2 |
 
 Ce que le prototype a appris :
 
@@ -86,13 +86,12 @@ Ce que le prototype a appris :
 
 ## Suite
 
-1. Test 2 avec un jeton dédié : Claude Code dans le conteneur (image `claude-code:node` de claudeSetup, ou une image à nous), derrière le proxy du jeton, sans aucun domaine dans Squid ; ajouter ce que le journal montre comme bloqué et nécessaire.
+1. Combiner le test 2 et la trace `strace` : mesurer le ralentissement et voir les connexions directes éventuelles de Claude Code ; image de l'agent à nous (Claude Code à jour, `strace`).
 2. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
 3. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
 4. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, image de l'agent), la CI les valide avant le merge.
 
 ## Questions ouvertes
 
-- Quels domaines le jeton doit-il joindre en plus de `api.anthropic.com` ? Test 2.
 - Durée de validité exacte d'un jeton `setup-token`, et comment le renouveler. unverified
 - Version des images à figer (`ubuntu/squid:latest` dans le prototype) : à figer par digest, avec Renovate pour les mises à jour.

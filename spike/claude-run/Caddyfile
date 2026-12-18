@@ -1,0 +1,17 @@
+# Token proxy: the agent talks plain HTTP to it inside the internal network;
+# it swaps the fake token for the real one and forwards to the model API.
+{
+	admin off
+}
+
+:8080 {
+	reverse_proxy https://api.anthropic.com {
+		header_up Host api.anthropic.com
+		header_up Authorization "Bearer {env.REAL_TOKEN}"
+	}
+	# Caddy redacts the Authorization header in access logs
+	log {
+		output stdout
+		format json
+	}
+}

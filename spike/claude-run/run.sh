@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Test 2: real Claude Code in the agent container, real token only in the token proxy.
+# Usage: run.sh [prompt]
+# The real token comes from the GNOME keyring (token.py store), or from the file
+# named by AGENT_SANDBOX_TOKEN_FILE if set.
+set -euo pipefail
+cd "$(dirname "$0")"
+prompt=${1:-"Dis bonjour en une phrase."}
+
+run=$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-run.XXXXXX")
+canary="CANARY-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+mkdir -p "$run/home/.claude" "$run/out" "$run/logs"
+echo '{}' > "$run/home/.claude.json"
+echo "invalid.invalid" > "$run/allowed-domains.txt"   # Squid needs a non-empty list
+chmod -R a+rwX "$run"
+
+export RUN_DIR="$run" PROMPT="$prompt" FAKE_TOKEN="sk-ant-oat01-$canary"
+if [[ -n ${AGENT_SANDBOX_TOKEN_FILE:-} ]]; then
+  REAL_TOKEN=$(tr -d ' \n' < "$AGENT_SANDBOX_TOKEN_FILE"); REAL_TOKEN=${REAL_TOKEN#CLAUDE_CODE_OAUTH_TOKEN=}
+else
+  REAL_TOKEN=$(python3 -I token.py lookup)
+fi
+export REAL_TOKEN
+
+start=$(date +%s)
+docker compose up --abort-on-container-exit --exit-code-from agent >"$run/compose.log" 2>&1 && status=0 || status=$?
+end=$(date +%s)
+docker compose logs --no-log-prefix tokenproxy > "$run/tokenproxy.log" 2>&1 || true
+docker compose down >/dev/null 2>&1
+docker run --rm -v "$run/logs:/l" busybox cat /l/access.log > "$run/access.log" 2>/dev/null || true
+
+# Never print the real token: check it appears nowhere we keep.
+if grep -rqF "$REAL_TOKEN" "$run"; then echo "WARNING: real token found in run dir"; fi
+unset REAL_TOKEN
+
+echo "exit: $status, duration: $((end - start))s"
+echo "=== agent result"
+grep 'agent-1' "$run/compose.log" | sed 's/^agent-1  | //' | grep '"type":"result"' | cut -c1-600 || true
+echo "=== token proxy requests (method, uri, status)"
+grep -o '"method":"[A-Z]*".*"uri":"[^"]*"' "$run/tokenproxy.log" | sed -E 's/.*"method":"([A-Z]+)".*"uri":"([^"]*)".*/\1 \2/' | sort | uniq -c || true
+grep -o '"status":[0-9]*' "$run/tokenproxy.log" | sort | uniq -c || true
+echo "=== squid (everything else the agent tried)"
+cat "$run/access.log"
+echo "run dir: $run"
