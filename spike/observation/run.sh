@@ -27,4 +27,8 @@ docker run --rm -v "$run/logs:/l" busybox cat /l/access.log > "$run/access.log" 
 # Hand back only regular files and dirs; list what was refused
 python3 -I collect.py "$run/out" "$run/result" > "$run/collect.log"
 
-RUN_DIR="$run" CANARY="$canary" bash ./check.sh
+status=0
+RUN_DIR="$run" CANARY="$canary" bash ./check.sh || status=1
+echo
+RUN_DIR="$run" python3 -I check_report.py || status=1
+exit $status
