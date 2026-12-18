@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Test 2: real Claude Code in the agent container, real token only in the token proxy.
 # Usage: run.sh [prompt]
+# Optional env: IN_DIR (mounted read-only at /in, which becomes the working dir),
+#               CLAUDE_ARGS (default: --max-turns 3)
 # The real token comes from the GNOME keyring (token.py store), or from the file
 # named by AGENT_SANDBOX_TOKEN_FILE if set.
 set -euo pipefail
@@ -14,7 +16,10 @@ echo '{}' > "$run/home/.claude.json"
 echo "invalid.invalid" > "$run/allowed-domains.txt"   # Squid needs a non-empty list
 chmod -R a+rwX "$run"
 
-export RUN_DIR="$run" PROMPT="$prompt" FAKE_TOKEN="sk-ant-oat01-$canary"
+mkdir -p "$run/in"
+if [[ -n ${IN_DIR:-} ]]; then IN_DIR=$(realpath "$IN_DIR"); WORKDIR=/in; else IN_DIR="$run/in"; WORKDIR=/out; fi
+export RUN_DIR="$run" PROMPT="$prompt" FAKE_TOKEN="sk-ant-oat01-$canary" IN_DIR WORKDIR
+export CLAUDE_ARGS=${CLAUDE_ARGS:---max-turns 3}
 if [[ -n ${AGENT_SANDBOX_TOKEN_FILE:-} ]]; then
   REAL_TOKEN=$(tr -d ' \n' < "$AGENT_SANDBOX_TOKEN_FILE"); REAL_TOKEN=${REAL_TOKEN#CLAUDE_CODE_OAUTH_TOKEN=}
 else
