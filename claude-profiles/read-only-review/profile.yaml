@@ -1,0 +1,2 @@
+# --tools is a closed list (--allowedTools is not): the agent only has these.
+tools: [Read, Grep, Glob]

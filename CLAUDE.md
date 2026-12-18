@@ -10,13 +10,13 @@ Les scénarios de `spike/observation/scenarios/` imitent un agent malveillant (e
 
 Toute review du code de ce dépôt (relecture, audit, code review par un agent) tourne à l'intérieur de la sandbox, le dépôt monté en lecture seule. C'est notre propre outil mis à l'épreuve sur du vrai travail : chaque review vérifie aussi que la sandbox tient.
 
-Tant que `agent-sandbox run` n'existe pas, lancer depuis `spike/claude-run/` (jeton lu dans le trousseau GNOME, voir `token.py`) :
+Lancer depuis la racine du dépôt (jeton lu dans le trousseau GNOME, voir `agent_sandbox/keyring_token.py`) :
 
 ```bash
-IN_DIR=../.. CLAUDE_ARGS='--model opus --tools Read,Grep,Glob --max-turns 80' ./run.sh "<consigne de review>"
+./agent-sandbox run review --in . --out <dossier hors du dépôt> "<consigne de review>"
 ```
 
-La review est le champ `result` de la ligne `"type":"result"` dans `compose.log` du dossier de lancement affiché en fin de sortie. Garder les reviews utiles dans `docs/reviews/`, en tête : comment elle a tourné et ce qui a été vérifié depuis.
+La review est le champ `agent.answer.untrusted` de `report.json` dans le dossier `--out` ; vérifier d'abord `verdict` (`clean` attendu). Garder les reviews utiles dans `docs/reviews/`, en tête : comment elle a tourné et ce qui a été vérifié depuis.
 
 ## Tests : uniquement des cibles sans valeur
 

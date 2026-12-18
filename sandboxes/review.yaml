@@ -1,0 +1,6 @@
+description: Review de code, dépôt en lecture seule, outils de lecture seulement ; la review est la réponse de l'agent
+claude_profile: read-only-review
+input: required
+model: opus
+max_turns: 80
+timeout: 30m

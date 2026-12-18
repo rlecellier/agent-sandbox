@@ -22,6 +22,8 @@ def kind(mode: int) -> str:
 
 
 def main(src: str, dst: str) -> int:
+    # A name that is not valid UTF-8 must not crash the collection halfway
+    sys.stdout.reconfigure(errors="backslashreplace")
     os.makedirs(dst, exist_ok=False)
     for root, dirs, files in os.walk(src, followlinks=False):
         rel = os.path.relpath(root, src)

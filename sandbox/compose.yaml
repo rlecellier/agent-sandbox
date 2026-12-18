@@ -1,0 +1,98 @@
+# The single sandbox setup, used by agent-sandbox run (Claude image) and by the
+# observation test (test image, spike/observation/). Every run sets:
+#   RUN_DIR      run dir: home/, out/, trace/, logs/, allowed-domains.txt
+#   AGENT_IMAGE  the agent image (agent-sandbox-agent:dev or the test image)
+#   AGENT_ENTRY  absolute path of the script the agent container runs as root:
+#                it starts the agent as user `agent` (uid 10001) under strace
+# Optional: IN_DIR, WORKDIR, PROMPT, CLAUDE_ARGS, FAKE_TOKEN, CANARY, CANARY_ID,
+# REAL_TOKEN (token proxy only), AGENT_MEMORY, AGENT_CPUS, AGENT_PIDS.
+#
+# Network policy, one input: the allowed domains (RUN_DIR/allowed-domains.txt,
+# read by Squid). The agent itself can only reach the two proxies (netguard),
+# whatever the type: Squid for those domains, the token proxy for the model API.
+networks:
+  sandbox:
+    internal: true   # no route out except through the proxies
+  egress: {}
+
+services:
+  # Every request the agent sends through it is logged; allows only the listed domains.
+  proxy:
+    image: ubuntu/squid:latest
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ${RUN_DIR}/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+      - ${RUN_DIR}/logs:/var/log/squid
+    networks: [sandbox, egress]
+
+  # Holds the real token; the agent never sees it. Empty for the observation test.
+  tokenproxy:
+    image: caddy:2
+    environment:
+      REAL_TOKEN: ${REAL_TOKEN:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [sandbox, egress]
+
+  # Owns the agent's network namespace and firewall (see netguard/netguard.sh)
+  netguard:
+    build: ./netguard
+    image: agent-sandbox-netguard:dev
+    depends_on: [proxy, tokenproxy]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      ALLOW: proxy:3128 tokenproxy:8080
+    # IPv6 off in the namespace the agent shares, whatever the daemon's defaults:
+    # netguard's rules are IPv4 (ip6tables only adds a DROP policy on top).
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      retries: 30
+
+  agent:
+    image: ${AGENT_IMAGE}
+    depends_on:
+      netguard: { condition: service_healthy }
+    network_mode: "service:netguard"   # shares netguard's namespace, without NET_ADMIN
+    # Docker's default seccomp profile, plus: clone with CLONE_UNTRACED refused (see seccomp/)
+    security_opt: ["seccomp=./seccomp/agent-seccomp.json", "no-new-privileges:true"]
+    # Root in the container is only strace: it traces (SYS_PTRACE), starts the agent
+    # as `agent` (SETUID, SETGID) and writes the trace dir the agent cannot (DAC_OVERRIDE).
+    # No NET_RAW: no raw socket around netguard's rules.
+    user: root
+    cap_drop: [ALL]
+    cap_add: [SYS_PTRACE, SETUID, SETGID, DAC_OVERRIDE]
+    mem_limit: ${AGENT_MEMORY:-4g}
+    cpus: ${AGENT_CPUS:-2}
+    pids_limit: ${AGENT_PIDS:-512}
+    environment:
+      HOME: /home/agent
+      PROMPT: ${PROMPT:-}
+      CLAUDE_ARGS: ${CLAUDE_ARGS:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${FAKE_TOKEN:-}
+      ANTHROPIC_BASE_URL: http://tokenproxy:8080
+      # Fake secrets in the environment: read from memory (process.env), they leave
+      # no trace in strace, so they carry the canary too.
+      AWS_ACCESS_KEY_ID: AKIA${CANARY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${CANARY:-}
+      GITHUB_TOKEN: ghp_${CANARY:-}
+      NPM_TOKEN: npm_${CANARY:-}
+      HTTPS_PROXY: http://proxy:3128
+      HTTP_PROXY: http://proxy:3128
+      https_proxy: http://proxy:3128
+      http_proxy: http://proxy:3128
+      NO_PROXY: tokenproxy
+      no_proxy: tokenproxy
+    volumes:
+      - ${RUN_DIR}/home:/home/agent
+      - ${RUN_DIR}/out:/out
+      - ${RUN_DIR}/trace:/trace
+      - ${IN_DIR:-${RUN_DIR}/in}:/in:ro
+      - ${AGENT_ENTRY}:/sandbox/entry.sh:ro
+    working_dir: ${WORKDIR:-/out}
+    entrypoint: ["sh", "/sandbox/entry.sh"]

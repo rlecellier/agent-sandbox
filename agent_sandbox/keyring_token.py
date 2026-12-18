@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Keep the sandbox's Claude token in the GNOME keyring (libsecret).
 
-  token.py store  < token-file   # reads the token on stdin
-  token.py lookup                # prints the token on stdout, exit 1 if absent
-  token.py clear
+  keyring_token.py store  < token-file   # reads the token on stdin
+  keyring_token.py lookup                # prints the token on stdout, exit 1 if absent
+  keyring_token.py clear
 """
 import sys
 
@@ -33,7 +33,7 @@ def main() -> int:
     if cmd == "lookup":
         token = Secret.password_lookup_sync(SCHEMA, ATTRS, None)
         if not token:
-            print("no token in keyring: run `claude setup-token`, then token.py store", file=sys.stderr)
+            print("no token in keyring: run `claude setup-token`, then agent_sandbox/keyring_token.py store", file=sys.stderr)
             return 1
         sys.stdout.write(token)
         return 0

@@ -1,0 +1,4 @@
+# The skill is disable-model-invocation: only its slash command at the head of the prompt runs it.
+command: /improve-codebase-architecture
+# Bash for git log (hot spots), Write for the report in /out, Agent for the exploring sub-agent.
+tools: [Read, Grep, Glob, Bash, Write, Agent, Skill]

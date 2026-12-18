@@ -1,0 +1,6 @@
+description: Revue d'architecture (/improve-codebase-architecture), rapport HTML écrit dans /out
+claude_profile: architecture
+input: required
+model: opus
+max_turns: 80
+timeout: 45m
