@@ -18,5 +18,5 @@ services:
       - -c
       - >-
         sleep 2; exec strace -f -qq -tt -y -u node -o /trace/agent.log -e signal=none
-        -e trace=open,openat,openat2,execve,connect,unlink,unlinkat,rename,renameat,renameat2
+        -e trace=open,openat,openat2,execve,connect,unlink,unlinkat,rename,renameat,renameat2,link,linkat
         claude -p "$$PROMPT" --output-format stream-json --verbose $$CLAUDE_ARGS < /dev/null

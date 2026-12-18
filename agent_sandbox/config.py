@@ -120,7 +120,7 @@ def positive_int(value, what: str) -> int:
 
 def check_model(model) -> str:
     model = str(model)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]*", model) or "[" in model:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", model):
         raise ConfigError(f"invalid model name: {model!r}")
     return model
 

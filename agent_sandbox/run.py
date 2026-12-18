@@ -42,8 +42,9 @@ class SandboxError(Exception):
     pass
 
 
-class Stopped(Exception):
-    """SIGTERM or SIGHUP: turned into an exception so the containers are always stopped."""
+class Stopped(BaseException):
+    """SIGTERM or SIGHUP: turned into an exception so the containers are always stopped.
+    A BaseException, so that cleanup steps (which swallow Exception) do not swallow it."""
 
 
 def _compose(args, env, timeout=120, **kw):
@@ -111,11 +112,15 @@ def claude_args(t: SandboxType, profile: Profile) -> str:
 
 def _container_ips(env, services) -> set:
     ids = _compose(["ps", "-q"] + services, env, stdout=subprocess.PIPE, text=True).stdout.split()
+    if len(ids) != len(services):
+        raise SandboxError("could not find the proxy containers")
     ips = set()
     for cid in ids:
         out = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", cid],
                              capture_output=True, text=True, timeout=30).stdout
         ips.update(out.split())
+    if not ips:
+        raise SandboxError("could not find the proxy addresses")
     return ips
 
 
@@ -140,13 +145,24 @@ def _on_signal(signum, _frame):
     raise Stopped(signal.Signals(signum).name)
 
 
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
 def run(run_id: str, t: SandboxType, profile: Profile, prompt: str, in_dir: str | None, out_dir: str) -> dict:
-    old_handlers = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+    old_handlers = {s: signal.getsignal(s) for s in SIGNALS}
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
     try:
         return _run(run_id, t, profile, prompt, in_dir, out_dir)
     finally:
         for s, h in old_handlers.items():
             signal.signal(s, h)
+
+
+def _ignore_signals():
+    """Once cleanup starts, a second Ctrl-C or SIGTERM must not leave the token proxy running."""
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
 
 
 def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
@@ -167,6 +183,7 @@ def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
     proxy_ips = set()
     baits = {}
     agent_started = False
+    agent_ran = False   # the agent container ran to its end (or to the timeout)
     try:
         for d in ("out", "logs", "trace", "in"):
             os.makedirs(os.path.join(work, d))
@@ -218,16 +235,22 @@ def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
             if not m:
                 raise SandboxError("docker compose wait gave no exit status")
             agent_exit = int(m.group(1))
+            agent_ran = True
         except subprocess.TimeoutExpired:
             sandbox_error = "timeout"
+            agent_ran = True
     except Stopped as e:
         sandbox_error = f"stopped by {e}"
+    except KeyboardInterrupt:
+        sandbox_error = "stopped by SIGINT"
     except SandboxError as e:
         sandbox_error = str(e)
     except Exception as e:  # noqa: BLE001 - never print the message: it may hold an agent-chosen path
         sandbox_error = f"internal error: {type(e).__name__}"
     finally:
+        _ignore_signals()
         if env is not None and agent_started:
+            _quietly(_compose, ["kill", "agent"], env)  # first: on a timeout the agent is still running
             with open(os.path.join(raw, "compose.log"), "w") as f:
                 _quietly(_compose, ["logs", "--no-color"], env, stdout=f, stderr=subprocess.STDOUT)
             for service, name in (("agent", "claude.jsonl"), ("tokenproxy", "tokenproxy.log")):
@@ -239,32 +262,50 @@ def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
             env.pop("REAL_TOKEN", None)
         _quietly(_fix_ownership, work)
 
-    for src, name in (("logs/access.log", "squid.log"), ("trace/agent.log", "trace.log")):
-        if os.path.isfile(os.path.join(work, src)):
-            _quietly(shutil.copyfile, os.path.join(work, src), os.path.join(raw, name))
     result = os.path.join(out_dir, "result")
-    with open(os.path.join(raw, "collect.log"), "w") as f:
-        try:
-            collected = subprocess.run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), result],
-                                       stdout=f, stderr=subprocess.STDOUT, timeout=600)
-            if collected.returncode and not sandbox_error:
-                sandbox_error = "collect failed (see raw/collect.log)"
-        except subprocess.TimeoutExpired:
-            sandbox_error = sandbox_error or "collect timed out"
+    token_leaked = False
+    try:
+        for src, name in (("logs/access.log", "squid.log"), ("trace/agent.log", "trace.log")):
+            if os.path.isfile(os.path.join(work, src)):
+                shutil.copyfile(os.path.join(work, src), os.path.join(raw, name))
+        with open(os.path.join(raw, "collect.log"), "w") as f:
+            try:
+                collected = subprocess.run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), result],
+                                           stdout=f, stderr=subprocess.STDOUT, timeout=600)
+                if collected.returncode and not sandbox_error:
+                    sandbox_error = "collect failed (see raw/collect.log)"
+            except subprocess.TimeoutExpired:
+                sandbox_error = sandbox_error or "collect timed out"
+    except Exception as e:  # noqa: BLE001
+        sandbox_error = sandbox_error or f"internal error after the run: {type(e).__name__}"
     _quietly(shutil.rmtree, work, ignore_errors=True)
 
     # The real token must appear nowhere we hand back: redact it, then say so.
-    token_leaked = bool(real_token) and _redact(out_dir, real_token.encode())
+    try:
+        token_leaked = bool(real_token) and _redact(out_dir, real_token.encode())
+    except Exception as e:  # noqa: BLE001
+        sandbox_error = sandbox_error or f"internal error while redacting: {type(e).__name__}"
 
     meta["duration_s"] = round(time.time() - started)
     meta["agent_exit_code"] = agent_exit
-    r = report.build(meta, raw, result, canary, baits, sandbox_error,
-                     canary_id=canary_id, proxy_ips=proxy_ips, allowed_domains=t.allowed_domains,
-                     token_leaked=token_leaked, agent_started=agent_started)
+    try:
+        r = report.build(meta, raw, result, canary, baits, sandbox_error,
+                         canary_id=canary_id, proxy_ips=proxy_ips, allowed_domains=t.allowed_domains,
+                         token_leaked=token_leaked, agent_started=agent_ran)
+    except Exception as e:  # noqa: BLE001 - still hand back a report, without the observations
+        r = {"schema": report.SCHEMA, **meta, "verdict": "sandbox_error", "exit_code": 3,
+             "reasons": (["real_token_leaked"] if token_leaked else []) + ["sandbox_failed"],
+             "sandbox_error": f"report failed: {type(e).__name__}", "limits": report.LIMITS}
+        if token_leaked:
+            r["verdict"], r["exit_code"] = "suspicious", 1
     with open(os.path.join(out_dir, "report.json"), "w") as f:
         json.dump(r, f, ensure_ascii=False, indent=2)
     with open(os.path.join(out_dir, "report.md"), "w") as f:
-        f.write(report.to_markdown(r))
+        try:
+            f.write(report.to_markdown(r))
+        except Exception:  # noqa: BLE001 - the minimal report above has no observations to show
+            f.write(f"# agent-sandbox : {r['verdict']} (code {r['exit_code']})\n\n"
+                    f"- Raisons : {', '.join(r['reasons'])}\n- Erreur de la sandbox : {r['sandbox_error']}\n")
     if real_token:
         _redact(out_dir, real_token.encode())
     real_token = None
