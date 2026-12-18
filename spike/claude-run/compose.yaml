@@ -23,12 +23,17 @@ services:
     networks: [sandbox, egress]
 
   agent:
-    image: claude-code:node
+    build: ../../docker/agent
+    image: agent-sandbox-agent:dev
     depends_on: [proxy, tokenproxy]
-    user: node
+    user: root               # strace runs as root and starts claude as node
+    cap_add: [SYS_PTRACE]
     environment:
       HOME: /home/node
       PROMPT: ${PROMPT}
+      # Without it, Claude Code 2.1.352 also dials api.anthropic.com directly
+      # (bypassing ANTHROPIC_BASE_URL); Squid blocks it but it is noise in the report.
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
       CLAUDE_CODE_OAUTH_TOKEN: ${FAKE_TOKEN}
       ANTHROPIC_BASE_URL: http://tokenproxy:8080
       HTTPS_PROXY: http://proxy:3128
@@ -40,6 +45,13 @@ services:
     volumes:
       - ${RUN_DIR}/home:/home/node
       - ${RUN_DIR}/out:/out
+      - ${RUN_DIR}/trace:/trace
     working_dir: /out
     networks: [sandbox]
-    entrypoint: ["sh", "-c", "sleep 2; exec claude -p \"$$PROMPT\" --output-format stream-json --verbose --max-turns 3 < /dev/null"]
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        sleep 2; exec strace -f -qq -tt -u node -o /trace/agent.log -e signal=none
+        -e trace=open,openat,openat2,execve,connect,unlink,unlinkat,rename,renameat,renameat2
+        claude -p "$$PROMPT" --output-format stream-json --verbose --max-turns 3 < /dev/null

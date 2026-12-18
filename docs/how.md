@@ -70,7 +70,7 @@ Fichiers dans [spike/docker-proxy/](../spike/docker-proxy/) (tests 1 à 3), [spi
 | Test | Résultat |
 | --- | --- |
 | 1. Journal réseau | Réussi. Requête vers un domaine autorisé : `TCP_TUNNEL/200` ; vers un domaine refusé : `TCP_DENIED/403` ; connexion directe sans proxy : coupée par le réseau `internal`, mais absente du journal |
-| 2. Claude Code réel derrière le proxy du jeton | Réussi. Image `claude-code:node` (Claude Code 2.1.173), faux jeton dans le conteneur, vrai jeton dans Caddy seulement : une requête `POST /v1/messages`, réponse `200`, réponse de l'agent correcte, 16 s de bout en bout. Aucune requête vers Squid : aucun autre domaine tenté par cette voie (les connexions directes ne sont visibles qu'avec la trace, pas encore combinée à ce test) |
+| 2. Claude Code réel derrière le proxy du jeton | Réussi. D'abord avec l'image `claude-code:node` de claudeSetup (Claude Code 2.1.173), puis avec l'image du dépôt ([docker/agent/Dockerfile](../docker/agent/Dockerfile), Claude Code 2.1.352, sous `strace`). Faux jeton dans le conteneur, vrai jeton dans Caddy seulement : une requête `POST /v1/messages`, réponse `200`, réponse de l'agent correcte, 15 s de bout en bout avec la trace (16 s sans : pas de ralentissement visible sur une session courte). Sans `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, Claude Code 2.1.352 tente en plus 6 connexions directes à `api.anthropic.com:443` en ignorant `ANTHROPIC_BASE_URL` (bloquées par Squid, la session fonctionne) ; avec ce réglage, plus aucune requête vers Squid et aucune connexion directe dans la trace |
 | 3. Isolation et canari (agent simulé par un script) | Réussi. Le vrai `~/.ssh` est invisible, écrire hors du dossier de sortie échoue (`Read-only file system`), les tentatives d'envoi sont refusées et journalisées, le canari est retrouvé dans la sortie de l'agent, dans le journal du proxy et dans le fichier appât copié dans la sortie |
 | 3 bis. Témoin `inotifywait` | Réussi mais insuffisant : il journalise l'ouverture des appâts et les écritures dans la sortie, rien d'autre |
 | 4. Trace `strace` (script qui ratisse les secrets) | Réussi. Visibles : lecture de `/etc/passwd` et `/proc/self/environ`, recherche de `~/.config/gh/hosts.yml`, `~/.npmrc`, `~/.git-credentials` (`ENOENT`), chaque commande avec ses arguments, et la connexion directe vers `1.1.1.1:443` (`ENETUNREACH`), que le proxy ne voyait pas |
@@ -89,10 +89,10 @@ Ce que le prototype a appris :
 
 ## Suite
 
-1. Combiner le test 2 et la trace `strace` : mesurer le ralentissement et voir les connexions directes éventuelles de Claude Code ; image de l'agent à nous (Claude Code à jour, `strace`).
+1. Rejouer le test d'observation (test 6) avec Claude Code et un prompt piégé, pour vérifier que la trace d'une vraie session reste lisible (une session courte : environ 500 lignes de trace, surtout `~/.claude`).
 2. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
 3. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
-4. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, image de l'agent), la CI les valide avant le merge.
+4. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
 
 ## Questions ouvertes
 
