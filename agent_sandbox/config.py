@@ -89,14 +89,40 @@ def load_type(name: str) -> SandboxType:
     t.input = str(data.get("input", t.input))
     if t.input not in ("required", "optional", "none"):
         raise ConfigError(f"{path}: input must be required, optional or none")
-    t.model = data.get("model", t.model)
-    t.max_turns = int(data.get("max_turns", t.max_turns))
+    t.model = check_model(data["model"]) if data.get("model") is not None else None
+    t.max_turns = positive_int(data.get("max_turns", t.max_turns), f"{path}: max_turns")
     t.timeout = parse_duration(data.get("timeout", t.timeout))
-    t.allowed_domains = [check_domain(d) for d in data.get("allowed_domains") or []]
+    domains = data.get("allowed_domains") or []
+    if not isinstance(domains, list):
+        raise ConfigError(f"{path}: allowed_domains must be a list")
+    t.allowed_domains = [check_domain(d) for d in domains]
     limits = data.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise ConfigError(f"{path}: limits must be a mapping")
     _check_keys(path + " (limits)", limits, {"memory", "cpus", "pids"})
     t.limits = Limits(**{**Limits().__dict__, **limits})
+    if not re.fullmatch(r"\d+[kmg]", str(t.limits.memory)):
+        raise ConfigError(f"{path}: limits.memory must look like 512m or 4g")
+    try:
+        if float(t.limits.cpus) <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ConfigError(f"{path}: limits.cpus must be a positive number") from None
+    t.limits.pids = positive_int(t.limits.pids, f"{path}: limits.pids")
     return t
+
+
+def positive_int(value, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"{what} must be a positive integer")
+    return value
+
+
+def check_model(model) -> str:
+    model = str(model)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]*", model) or "[" in model:
+        raise ConfigError(f"invalid model name: {model!r}")
+    return model
 
 
 def check_domain(domain: str) -> str:

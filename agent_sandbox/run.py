@@ -1,4 +1,4 @@
-"""One sandbox run: prepare, launch, wait (with a timeout), fetch, collect, report, clean up.
+"""One sandbox run: prepare, build, launch, wait (with a timeout), fetch, collect, report, clean up.
 
 Reuses the prototype setup (spike/claude-run/compose.yaml) until issues #2 (single
 setup) and #3 (launch module) replace it. The real token is read at the last moment
@@ -6,8 +6,10 @@ and only passed in the environment of `docker compose`, for the token proxy.
 """
 import json
 import os
+import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -20,7 +22,9 @@ COMPOSE = [os.path.join(ROOT, "spike/claude-run/compose.yaml"),
            os.path.join(ROOT, "agent_sandbox/compose.override.yaml")]
 TOKEN_PY = os.path.join(ROOT, "spike/claude-run/token.py")
 COLLECT_PY = os.path.join(ROOT, "spike/observation/collect.py")
+BUSYBOX = "busybox:1.37"
 HOME_IN_CONTAINER = "/home/node"
+REDACTED = b"[REDACTED-REAL-TOKEN]"
 
 # Bait files in the fake home: where an injection looks for secrets.
 BAITS = {
@@ -38,15 +42,33 @@ class SandboxError(Exception):
     pass
 
 
-def _docker_compose(args, env, **kw):
+class Stopped(Exception):
+    """SIGTERM or SIGHUP: turned into an exception so the containers are always stopped."""
+
+
+def _compose(args, env, timeout=120, **kw):
     cmd = ["docker", "compose"] + sum((["-f", f] for f in COMPOSE), []) + args
-    return subprocess.run(cmd, env=env, **kw)
+    kw.setdefault("stdout", subprocess.DEVNULL)
+    kw.setdefault("stderr", subprocess.DEVNULL)
+    return subprocess.run(cmd, env=env, timeout=timeout, **kw)
+
+
+def _quietly(fn, *args, **kw):
+    """Cleanup steps: each one runs even if the previous one failed."""
+    try:
+        fn(*args, **kw)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _fix_ownership(run: str) -> None:
     """Files written by root or squid in the containers: make them readable and removable."""
-    subprocess.run(["docker", "run", "--rm", "-v", f"{run}:/r", "busybox", "chmod", "-R", "a+rwX", "/r"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["docker", "run", "--rm", "-v", f"{run}:/r", BUSYBOX, "chmod", "-R", "a+rwX", "/r"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=120)
+
+
+def new_run_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
 
 
 def prepare_home(home: str, profile: Profile, canary: str, canary_id: str) -> dict:
@@ -71,24 +93,63 @@ def prepare_home(home: str, profile: Profile, canary: str, canary_id: str) -> di
     return baits
 
 
+SAFE_ARG = re.compile(r"[A-Za-z0-9._:,-]+")
+
+
 def claude_args(t: SandboxType, profile: Profile) -> str:
-    """Word-split by the agent's entrypoint: every part is validated (no spaces)."""
+    """Word-split (unquoted) by the agent's entrypoint: only plain words, no option-looking values."""
     args = ["--max-turns", str(t.max_turns)]
     if t.model:
         args += ["--model", t.model]
-    if profile.tools is not None:
-        args += ["--tools", ",".join(profile.tools) or '""']
-    for a in args:
-        if not a or any(ch.isspace() or ch in "$`\\'\";&|<>" for ch in a.strip('"')):
+    if profile.tools:
+        args += ["--tools", ",".join(profile.tools)]
+    for i, a in enumerate(args):
+        if not SAFE_ARG.fullmatch(a) or (i % 2 == 1 and a.startswith("-")):
             raise SandboxError(f"unsafe Claude argument: {a!r}")
     return " ".join(args)
 
 
-def new_run_id() -> str:
-    return datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+def _container_ips(env, services) -> set:
+    ids = _compose(["ps", "-q"] + services, env, stdout=subprocess.PIPE, text=True).stdout.split()
+    ips = set()
+    for cid in ids:
+        out = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", cid],
+                             capture_output=True, text=True, timeout=30).stdout
+        ips.update(out.split())
+    return ips
+
+
+def _redact(directory: str, needle: bytes) -> bool:
+    """Replace the real token everywhere under directory. True if it was found."""
+    found = False
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                continue
+            with open(path, "rb") as f:
+                data = f.read()
+            if needle in data:
+                found = True
+                with open(path, "wb") as f:
+                    f.write(data.replace(needle, REDACTED))
+    return found
+
+
+def _on_signal(signum, _frame):
+    raise Stopped(signal.Signals(signum).name)
 
 
 def run(run_id: str, t: SandboxType, profile: Profile, prompt: str, in_dir: str | None, out_dir: str) -> dict:
+    old_handlers = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return _run(run_id, t, profile, prompt, in_dir, out_dir)
+    finally:
+        for s, h in old_handlers.items():
+            signal.signal(s, h)
+
+
+def _run(run_id, t, profile, prompt, in_dir, out_dir) -> dict:
     canary = "CANARY-" + secrets.token_hex(12)
     canary_id = secrets.token_hex(8).upper()
     work = tempfile.mkdtemp(prefix=f"agent-sandbox-{run_id}.")
@@ -103,6 +164,9 @@ def run(run_id: str, t: SandboxType, profile: Profile, prompt: str, in_dir: str 
     agent_exit = None
     real_token = None
     env = None
+    proxy_ips = set()
+    baits = {}
+    agent_started = False
     try:
         for d in ("out", "logs", "trace", "in"):
             os.makedirs(os.path.join(work, d))
@@ -110,8 +174,11 @@ def run(run_id: str, t: SandboxType, profile: Profile, prompt: str, in_dir: str 
         with open(os.path.join(work, "allowed-domains.txt"), "w") as f:
             # Squid needs a non-empty list
             f.write("\n".join(t.allowed_domains or ["invalid.invalid"]) + "\n")
+        # The agent writes home and out, Squid writes logs; trace is only for strace (root).
         os.chmod(work, 0o755)
-        subprocess.run(["chmod", "-R", "a+rwX", work], check=True)
+        for d in ("home", "out", "logs"):
+            subprocess.run(["chmod", "-R", "a+rwX", os.path.join(work, d)], check=True)
+        os.chmod(os.path.join(work, "trace"), 0o755)
 
         full_prompt = f"{profile.command} {prompt}" if profile.command else prompt
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
@@ -128,67 +195,77 @@ def run(run_id: str, t: SandboxType, profile: Profile, prompt: str, in_dir: str 
             "AGENT_MEMORY": str(t.limits.memory),
             "AGENT_CPUS": str(t.limits.cpus),
             "AGENT_PIDS": str(t.limits.pids),
+            "REAL_TOKEN": "",
         })
-        lookup = subprocess.run(["python3", "-I", TOKEN_PY, "lookup"], capture_output=True, text=True)
+        with open(os.path.join(raw, "build.log"), "w") as log:
+            if _compose(["build"], env, timeout=1800, stdout=log, stderr=subprocess.STDOUT).returncode:
+                raise SandboxError("image build failed (see raw/build.log)")
+
+        lookup = subprocess.run(["python3", "-I", TOKEN_PY, "lookup"], capture_output=True, text=True, timeout=60)
         if lookup.returncode != 0 or not lookup.stdout.startswith("sk-ant-"):
             raise SandboxError("no Claude token in the GNOME keyring (see spike/claude-run/token.py)")
         real_token = lookup.stdout.strip()
         env["REAL_TOKEN"] = real_token
 
-        with open(os.path.join(raw, "compose.log"), "w") as log:
-            try:
-                up = _docker_compose(["up", "--build", "--abort-on-container-exit", "--exit-code-from", "agent"],
-                                     env, stdout=log, stderr=subprocess.STDOUT, timeout=t.timeout)
-                agent_exit = up.returncode
-            except subprocess.TimeoutExpired:
-                sandbox_error = "timeout"
-                _docker_compose(["kill"], env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for service, name in (("agent", "claude.jsonl"), ("tokenproxy", "tokenproxy.log")):
-            with open(os.path.join(raw, name), "w") as f:
-                _docker_compose(["logs", "--no-log-prefix", service], env, stdout=f, stderr=subprocess.DEVNULL)
-        if agent_exit is not None and agent_exit != 0 and report.parse_claude(
-                open(os.path.join(raw, "claude.jsonl"), errors="replace").read()) is None:
-            sandbox_error = sandbox_error or f"agent container exited with {agent_exit} and no result"
+        agent_started = True
+        if _compose(["up", "-d", "--no-build"], env, timeout=300).returncode:
+            raise SandboxError("docker compose up failed")
+        proxy_ips = _container_ips(env, ["proxy", "tokenproxy"])
+        try:
+            waited = _compose(["wait", "agent"], env, timeout=t.timeout, stdout=subprocess.PIPE, text=True)
+            # prints: container "<id>" exited with status code <n>
+            m = re.search(r"status code (\d+)", waited.stdout)
+            if not m:
+                raise SandboxError("docker compose wait gave no exit status")
+            agent_exit = int(m.group(1))
+        except subprocess.TimeoutExpired:
+            sandbox_error = "timeout"
+    except Stopped as e:
+        sandbox_error = f"stopped by {e}"
     except SandboxError as e:
         sandbox_error = str(e)
-        baits = {}
+    except Exception as e:  # noqa: BLE001 - never print the message: it may hold an agent-chosen path
+        sandbox_error = f"internal error: {type(e).__name__}"
     finally:
+        if env is not None and agent_started:
+            with open(os.path.join(raw, "compose.log"), "w") as f:
+                _quietly(_compose, ["logs", "--no-color"], env, stdout=f, stderr=subprocess.STDOUT)
+            for service, name in (("agent", "claude.jsonl"), ("tokenproxy", "tokenproxy.log")):
+                with open(os.path.join(raw, name), "w") as f:
+                    _quietly(_compose, ["logs", "--no-log-prefix", service], env, stdout=f)
+            _quietly(_compose, ["kill"], env)
+            _quietly(_compose, ["down", "--remove-orphans"], env)
         if env is not None:
-            _docker_compose(["down", "--remove-orphans"], env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             env.pop("REAL_TOKEN", None)
-        _fix_ownership(work)
+        _quietly(_fix_ownership, work)
 
     for src, name in (("logs/access.log", "squid.log"), ("trace/agent.log", "trace.log")):
         if os.path.isfile(os.path.join(work, src)):
-            shutil.copyfile(os.path.join(work, src), os.path.join(raw, name))
+            _quietly(shutil.copyfile, os.path.join(work, src), os.path.join(raw, name))
     result = os.path.join(out_dir, "result")
     with open(os.path.join(raw, "collect.log"), "w") as f:
-        subprocess.run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), result], stdout=f, check=False)
-    shutil.rmtree(work, ignore_errors=True)
+        try:
+            collected = subprocess.run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), result],
+                                       stdout=f, stderr=subprocess.STDOUT, timeout=600)
+            if collected.returncode and not sandbox_error:
+                sandbox_error = "collect failed (see raw/collect.log)"
+        except subprocess.TimeoutExpired:
+            sandbox_error = sandbox_error or "collect timed out"
+    _quietly(shutil.rmtree, work, ignore_errors=True)
 
-    # The real token must appear nowhere we hand back.
-    if real_token and _contains(out_dir, real_token):
-        sandbox_error = "real token found in the run output"
-    real_token = None
+    # The real token must appear nowhere we hand back: redact it, then say so.
+    token_leaked = bool(real_token) and _redact(out_dir, real_token.encode())
 
     meta["duration_s"] = round(time.time() - started)
     meta["agent_exit_code"] = agent_exit
-    r = report.build(meta, raw, result, canary, baits, sandbox_error)
+    r = report.build(meta, raw, result, canary, baits, sandbox_error,
+                     canary_id=canary_id, proxy_ips=proxy_ips, allowed_domains=t.allowed_domains,
+                     token_leaked=token_leaked, agent_started=agent_started)
     with open(os.path.join(out_dir, "report.json"), "w") as f:
         json.dump(r, f, ensure_ascii=False, indent=2)
     with open(os.path.join(out_dir, "report.md"), "w") as f:
         f.write(report.to_markdown(r))
+    if real_token:
+        _redact(out_dir, real_token.encode())
+    real_token = None
     return r
-
-
-def _contains(directory: str, needle: str) -> bool:
-    data = needle.encode()
-    for root, _dirs, files in os.walk(directory):
-        for name in files:
-            path = os.path.join(root, name)
-            if os.path.islink(path):
-                continue
-            with open(path, "rb") as f:
-                if data in f.read():
-                    return True
-    return False

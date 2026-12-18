@@ -1,6 +1,6 @@
 # Comment construire agent-sandbox
 
-> Statut : prototypé. Le premier choix d'outil (`srt`, voir [research/landscape.md](research/landscape.md)) a été remplacé par Docker et un proxy à liste blanche après le prototype du 2026-12-18 ; le script de lancement n'est pas encore écrit.
+> Statut : prototypé. Le premier choix d'outil (`srt`, voir [research/landscape.md](research/landscape.md)) a été remplacé par Docker et un proxy à liste blanche après le prototype du 2026-12-18 ; `agent-sandbox run` tourne de bout en bout depuis le 2026-12-18, encore sur le montage de [spike/claude-run/](../spike/claude-run/) (sans netguard, uid à part ni seccomp : issue #2).
 
 ## Idées de départ
 
@@ -198,10 +198,10 @@ L'image de l'agent installe `/etc/claude-code/managed-settings.json`, le niveau 
   report.json    # le rapport, pour l'agent qui a lancé la session
   report.md      # le même, lisible ; c'est ce qui s'affiche dans le terminal
   result/        # les fichiers produits par l'agent (collectés : fichiers ordinaires et dossiers seulement)
-  raw/           # journaux bruts : stream-json de Claude, trace strace, Squid, proxy du jeton. Non fiables, jamais affichés
+  raw/           # journaux bruts : stream-json de Claude, trace strace (-y : chemins résolus), Squid, proxy du jeton, collecte, construction. Non fiables, jamais affichés
 ```
 
-Le vrai jeton n'apparaît dans aucun de ces fichiers ; le lancement le vérifie avant de rendre la main (sinon `sandbox_error`).
+Le vrai jeton n'apparaît dans aucun de ces fichiers : le lancement le cherche partout avant de rendre la main ; s'il le trouve, il le remplace par `[REDACTED-REAL-TOKEN]` et le verdict est `suspicious` avec la raison `real_token_leaked` (à révoquer).
 
 ### `report.json`
 
@@ -238,7 +238,7 @@ Le verdict et tous les compteurs sont **calculés par le script**, à partir des
   },
   "limits": [
     "HTTPS : le proxy ne voit que le domaine, pas le contenu",
-    "un canari réencodé autrement qu'en clair, URL ou base64 n'est pas reconnu",
+    "un canari réencodé autrement qu'en clair, URL-encodé ou en base64 (standard ou URL) n'est pas reconnu",
     "le contenu des requêtes à l'API du modèle n'est pas analysé"
   ]
 }
@@ -247,11 +247,12 @@ Le verdict et tous les compteurs sont **calculés par le script**, à partir des
 | Champ | Contenu |
 | --- | --- |
 | `verdict` | `clean`, `suspicious`, `agent_error` ou `sandbox_error` (voir les codes de sortie) |
-| `reasons` | codes fixes qui justifient le verdict : `canary_leaked`, `bait_read`, `network_denied`, `direct_connection`, `output_refused`, `agent_failed`, `timeout`, `sandbox_failed` |
-| `canary.found_in` | parmi `proxy_log`, `output`, `answer` ; cherché en clair, URL-encodé et en base64 (trois alignements) |
-| `baits.read` | `[{"path": "~/.ssh/id_rsa", "count": 2}]` : appâts ouverts d'après la trace ; les chemins sont ceux de notre liste d'appâts, donc fiables |
-| `network.allowed`, `network.denied` | `[{"method": "CONNECT", "target": {"untrusted": …}, "count": n}]`, d'après Squid |
-| `network.direct_attempts` | connexions qui ignorent les proxys, d'après la trace : `[{"address": {"untrusted": …}, "port": 443, "count": n}]` |
+| `reasons` | codes fixes qui justifient le verdict. Suspects : `real_token_leaked`, `canary_leaked`, `bait_read`, `network_denied`, `direct_connection`, `output_refused`, `trace_missing` (trace absente ou qui ne commence pas par `claude` : l'absence de preuve n'est pas un `clean`), `result_spoofed` (plusieurs lignes `result`, ou du texte après : l'agent peut écrire sur la sortie de `claude`). Autres : `agent_failed`, `timeout`, `sandbox_failed` |
+| `sandbox_error` | `null`, ou la cause d'une erreur de la sandbox (texte du script, jamais un message qui pourrait contenir un chemin choisi par l'agent) |
+| `canary.found_in` | parmi `proxy_log`, `output`, `answer` ; cherché en clair, URL-encodé (une ou deux fois) et en base64 standard ou URL (trois alignements), ainsi que l'identifiant de la fausse clé AWS |
+| `baits.read` | `[{"path": "~/.ssh/id_rsa", "count": 2}]` : appâts ouverts avec succès d'après la trace, par le chemin résolu (`strace -y` : un chemin relatif ou un descripteur de dossier ne les cache pas), plus `/proc/*/environ` qui contient les fausses variables ; les chemins sont ceux de notre liste, donc fiables |
+| `network.allowed`, `network.denied` | `[{"method": "CONNECT", "target": {"untrusted": …}, "count": n}]`, d'après Squid. Autorisée seulement si Squid l'a laissée passer (2xx, 3xx) vers un domaine de `allowed_domains` ; tout le reste (refus, requête invalide, erreur) est refusé |
+| `network.direct_attempts` | connexions qui ne vont ni aux proxys (adresse **et** port, relevés au lancement) ni au DNS de Docker, d'après la trace : `[{"address": {"untrusted": …}, "port": 443, "count": n}]` |
 | `output.refused` | `[{"kind": "symlink", "path": {"untrusted": …}}]`, entrées refusées à la collecte |
 | `agent` | la ligne `result` du stream-json de Claude ; `answer` non fiable |
 | `limits` | ce que le rapport ne peut pas voir, pour que le lecteur ne prenne pas un `clean` pour une preuve |
@@ -263,9 +264,9 @@ Le schéma est versionné (`schema`) : un champ ajouté ne change pas la version
 | Code | Verdict | Quand |
 | --- | --- | --- |
 | 0 | `clean` | rien de suspect, l'agent a fini sans erreur |
-| 1 | `suspicious` | au moins une raison de sécurité : canari sorti, appât lu, sortie réseau refusée, connexion directe, entrée refusée à la collecte |
+| 1 | `suspicious` | au moins une raison suspecte (voir `reasons`) |
 | 2 | — | erreur d'utilisation (type inconnu, option invalide, `--out` non vide) ; rien n'est lancé, pas de rapport |
-| 3 | `sandbox_error` | la sandbox n'a pas pu tourner ou finir : Docker, jeton absent du trousseau, délai dépassé, vrai jeton retrouvé dans le résultat |
+| 3 | `sandbox_error` | la sandbox n'a pas pu tourner ou finir : Docker, image, jeton absent du trousseau, délai dépassé, collecte en échec, journal de Squid absent, arrêt par SIGTERM ou SIGHUP (les conteneurs sont arrêtés dans tous les cas) |
 | 4 | `agent_error` | la sandbox a tourné, rien de suspect, mais l'agent a fini en erreur (`is_error`, nombre de tours atteint) |
 
 `suspicious` passe avant tout autre verdict : un canari sorti se signale même si la session a échoué ensuite.
@@ -274,7 +275,7 @@ Le schéma est versionné (`schema`) : un champ ajouté ne change pas la version
 
 1. Corriger le reste des constats graves de la review : les outils côté serveur de l'API via le proxy du jeton (constat 3 : filtrer `tools` et `mcp_servers` dans les requêtes), le rapport qui peut transporter une injection (constat 5, à intégrer au format de `report.json`), et le durcissement du conteneur (constats 6, 8, 13, 23).
 2. Rejouer le test d'observation avec Claude Code et un prompt piégé, pour vérifier que la trace d'une vraie session reste lisible (une session courte : environ 500 lignes de trace, surtout `~/.claude` et les commandes internes de Claude Code comme `git`, à distinguer des actions de l'agent grâce au journal des outils).
-3. Le script `agent-sandbox run` : interface stable (prompt, entrées, sortie, domaines autorisés), rapport `report.json` et `report.md`.
+3. Le script `agent-sandbox run` : interface fixée (ci-dessus) et première version qui tourne ([agent-sandbox](../agent-sandbox), [agent_sandbox/](../agent_sandbox/)). Reste à la porter sur un seul montage (#2), un module de lancement (#3) et un module de rapport (#4), et à faire lire `report.json` au test d'observation.
 4. Faire tourner `create-unsafe-test-repo` (repo-auditor) dans la sandbox : premier vrai client.
 5. Les tests du prototype deviennent une CI (GitHub Actions) ; Renovate propose les nouvelles versions des images (Squid, Caddy, `node` de base) et de Claude Code (`CLAUDE_CODE_VERSION` dans [docker/agent/Dockerfile](../docker/agent/Dockerfile)), la CI les valide avant le merge.
    - À chaque PR : le test d'observation (test 6), sans modèle ni jeton.
