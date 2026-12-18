@@ -1,0 +1,15 @@
+#!/usr/bin/env -S python3 -I
+"""agent-sandbox: run an agent session in the sandbox and report what it tried.
+
+See docs/how.md, section "Interface : agent-sandbox run".
+"""
+import os
+import sys
+
+# -I keeps the caller's working dir (maybe an untrusted repo) off sys.path;
+# only this repository is added.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from agent_sandbox.cli import main  # noqa: E402
+
+sys.exit(main())

@@ -13,6 +13,10 @@ RUN apt-get update \
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force
 
+# Highest-priority Claude Code settings: no sandbox type or profile can lift them
+# (docs/how.md, "Ce qu'aucun type ne lève").
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+
 # The node user (uid 1000) runs the agent; strace runs as root and starts the
 # agent as node (strace -u node), so the agent cannot detach or kill the trace.
 ENV DISABLE_AUTOUPDATER=1 \
