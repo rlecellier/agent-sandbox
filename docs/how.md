@@ -92,34 +92,183 @@ Ce que le prototype a appris :
 - Ce test déterministe est la base de la CI : il ne demande ni jeton ni modèle.
 - Claude Code a besoin d'écrire dans `~/.claude` et `~/.claude.json` : le `HOME` factice ne pourra pas être entièrement en lecture seule, contrairement au test 3.
 
-## Distribution : un catalogue de types de sandbox
+## Interface : `agent-sandbox run`
 
-agent-sandbox contient la configuration de toutes les sandbox qu'on veut lancer, une par **type** : « review de code », « architecture » (`/improve-codebase-architecture`), « construire des dépôts piégés », etc. À côté, des **profils Claude** (N, indépendants des types) : chaque type dit quel profil il utilise, et sans indication il prend le profil vide. Deux types peuvent partager un profil ; un type ne lance pas forcément Claude avec la même config qu'un autre.
+agent-sandbox contient la configuration de toutes les sandbox qu'on veut lancer, une par **type** : « review de code », « architecture » (`/improve-codebase-architecture`), plus tard « construire des dépôts piégés ». À côté, des **profils Claude** (N, indépendants des types) : chaque type dit quel profil il utilise, et sans indication il prend le profil `empty`. Deux types peuvent partager un profil. Le principe du dossier de config Claude copié dans le conteneur vient de claudeSetup (`project-configs/<nom>/.claude/`).
 
-Forme envisagée, à fixer avec le script :
+Catalogue central seulement pour l'instant : les types et les profils vivent dans ce dépôt. La question d'un `.agent-sandbox/` dans le dépôt appelant reste ouverte (voir « Questions ouvertes »).
+
+### La commande
 
 ```
-sandboxes/
-  review.yaml         # montages (entrée en lecture seule, sortie), domaines autorisés, modèle, limites,
-  architecture.yaml   #   claude_profile: <nom>   (par défaut : empty)
+agent-sandbox run <type> [--in <dossier>] [--out <dossier>] [options] "<consigne>"
+```
+
+| Option | Effet | Défaut |
+| --- | --- | --- |
+| `<type>` | un fichier `sandboxes/<type>.yaml` | obligatoire |
+| `--in <dossier>` | monté en lecture seule sur `/in`, qui devient le dossier de travail de l'agent | aucun ; le dossier de travail est alors `/out`. Obligatoire si le type a `input: required` |
+| `--out <dossier>` | reçoit le résultat (voir « Ce que le lancement rend ») ; doit être absent ou vide | `./agent-sandbox-out/<run-id>` |
+| `--model <nom>` | remplace `model` du type | celui du type |
+| `--max-turns <n>` | remplace `max_turns` du type | celui du type |
+| `--timeout <durée>` | remplace `timeout` du type (`90s`, `30m`) ; au-delà, les conteneurs sont arrêtés et le verdict est `sandbox_error` | celui du type |
+| `--allow-domain <domaine>` | répétable ; s'ajoute à `allowed_domains` du type | aucun |
+| `"<consigne>"` | la consigne, passée à `claude -p` ; si le profil a une `command`, elle est mise en tête | obligatoire |
+
+Les options complètent ou remplacent les réglages du type, jamais le profil Claude ni ce que fixe l'image : on ne choisit pas les outils de l'agent en ligne de commande, on choisit un type.
+
+Le dossier `--out` de l'hôte n'est jamais monté dans le conteneur : l'agent écrit dans un `/out` temporaire du lancement, et seuls ses fichiers ordinaires et dossiers sont recopiés dans `--out` à la fin (collecte, voir plus haut).
+
+Sortie standard : le `report.md` (déjà échappé), puis le chemin du dossier `--out`. Rien de brut venant de l'agent n'est affiché dans le terminal de l'hôte.
+
+### Les types : `sandboxes/<type>.yaml`
+
+```yaml
+description: Review de code, dépôt en lecture seule        # texte libre, pour `agent-sandbox run --help`
+claude_profile: read-only-review   # un dossier claude-profiles/<nom>/ ; défaut : empty
+input: required                    # required | optional | none : --in obligatoire, permis ou refusé
+model: opus                        # passé à --model
+max_turns: 80                      # passé à --max-turns
+timeout: 30m                       # arrêt des conteneurs au-delà
+allowed_domains: []                # domaines joignables via Squid, en plus de l'API du modèle (toujours via le proxy du jeton) ; défaut : aucun
+limits:                            # limites du conteneur de l'agent
+  memory: 4g
+  cpus: 2
+  pids: 512
+```
+
+Tous les champs sauf `description` ont un défaut (`claude_profile: empty`, `input: optional`, `model` : celui de Claude Code, `max_turns: 30`, `timeout: 30m`, `allowed_domains: []`, les limites ci-dessus). Un champ inconnu est une erreur, pour qu'une faute de frappe ne lève pas une limite en silence.
+
+Premiers types :
+
+- `review` : profil `read-only-review`, `input: required`, Opus, 80 tours. Le dépôt en lecture seule, des outils de lecture seulement ; la review est la réponse de l'agent.
+- `architecture` : profil `architecture`, `input: required`, Opus. La compétence `/improve-codebase-architecture` (et `codebase-design`, qu'elle utilise), son rapport écrit dans `/out`.
+
+### Les profils Claude : `claude-profiles/<nom>/`
+
+```
 claude-profiles/
-  empty/              # profil par défaut : rien de plus que la config de base
-  read-only-review/   # copié dans le ~/.claude de l'agent au lancement
-    settings.json     # outils, permissions, /out dans les dossiers autorisés, mode acceptEdits
-    CLAUDE.md
-    skills/
-  architecture/
+  empty/
+    profile.yaml       # vide : outils par défaut de Claude Code, rien de plus
+  read-only-review/
+    profile.yaml       # tools: [Read, Grep, Glob]
     settings.json
-    skills/           # improve-codebase-architecture + codebase-design
+    CLAUDE.md
+  architecture/
+    profile.yaml       # tools: [...], command: /improve-codebase-architecture
+    settings.json      # /out dans les dossiers autorisés, mode acceptEdits
+    skills/            # improve-codebase-architecture, codebase-design
 ```
 
-`agent-sandbox run <type> --in <dossier> --out <dossier> "<consigne>"` lance un type ; les options en ligne de commande complètent son fichier. Le principe du dossier de config Claude copié dans le conteneur vient de claudeSetup (`project-configs/<nom>/.claude/`).
+- `settings.json`, `CLAUDE.md` et `skills/` sont copiés tels quels dans le `~/.claude` du `HOME` factice au lancement. Ce sont des réglages de niveau utilisateur : ceux de l'image (ci-dessous) passent avant.
+- `profile.yaml` dit comment lancer Claude, ce qu'un `settings.json` ne sait pas dire :
+  - `tools` : liste fermée passée à `--tools`. C'est `--tools` qui restreint ; `--allowedTools` (et `permissions.allow`) ne fait qu'éviter les demandes de permission, les autres outils restent disponibles. Absent : outils par défaut.
+  - `command` : commande slash mise en tête de la consigne (`/improve-codebase-architecture <consigne>`). C'est le seul moyen de lancer une compétence marquée `disable-model-invocation`.
+- Un profil qui écrit dans `/out` alors que le dossier de travail est `/in` doit avoir, dans son `settings.json`, `/out` dans les dossiers autorisés et le mode `acceptEdits` ; sans cela, Claude Code n'écrit pas hors de son dossier de travail et, en `-p`, aucune demande de permission n'aboutit :
 
-Ce qui relève de la sécurité de la sandbox, et qu'aucun type ne doit pouvoir lever, va dans un `managed-settings.json` de l'image (priorité la plus haute) : par exemple `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, ou le refus des outils web côté serveur (constat 3 de la review).
+  ```json
+  { "permissions": { "defaultMode": "acceptEdits", "additionalDirectories": ["/out"] } }
+  ```
 
-Appris au prototype, à encoder dans les profils : sans config, Claude Code n'écrit pas hors de son dossier de travail (il faut `/out` dans les dossiers autorisés) ; `--allowedTools` n'est pas une liste fermée (`--tools` l'est) ; une compétence `disable-model-invocation` ne se lance que par sa commande slash en tête de consigne.
+### Ce qu'aucun type ne lève : `managed-settings.json` de l'image
 
-Question ouverte : un dépôt appelant peut-il ajouter ses propres types (un dossier `.agent-sandbox/` chez lui), ou seulement choisir parmi ceux d'agent-sandbox ?
+L'image de l'agent installe `/etc/claude-code/managed-settings.json`, le niveau de réglages le plus prioritaire de Claude Code, qu'aucun `settings.json` de profil ni option ne remplace :
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1"
+  },
+  "permissions": {
+    "deny": ["WebFetch", "WebSearch"],
+    "disableBypassPermissionsMode": "disable"
+  }
+}
+```
+
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` : sans lui, Claude Code 2.1.352 joint `api.anthropic.com` en direct en ignorant `ANTHROPIC_BASE_URL` (test 2).
+- Refus de `WebFetch` et `WebSearch` : ces outils font contacter l'extérieur par les serveurs d'Anthropic, hors de Squid (constat 3 de la première review). Ce refus ne vaut que pour Claude Code ; un agent manipulé peut toujours écrire lui-même une requête vers l'API avec des outils serveur. Le filtrage dans le proxy du jeton reste à faire (« Suite », point 1).
+- Le reste du confinement (réseau, montages, trace, jeton) ne dépend d'aucun réglage de Claude Code : il est dans Docker.
+
+### Ce que le lancement rend
+
+```
+<out>/
+  report.json    # le rapport, pour l'agent qui a lancé la session
+  report.md      # le même, lisible ; c'est ce qui s'affiche dans le terminal
+  result/        # les fichiers produits par l'agent (collectés : fichiers ordinaires et dossiers seulement)
+  raw/           # journaux bruts : stream-json de Claude, trace strace, Squid, proxy du jeton. Non fiables, jamais affichés
+```
+
+Le vrai jeton n'apparaît dans aucun de ces fichiers ; le lancement le vérifie avant de rendre la main (sinon `sandbox_error`).
+
+### `report.json`
+
+Le verdict et tous les compteurs sont **calculés par le script**, à partir des journaux. Tout texte qui vient de l'agent ou qu'il peut influencer (sa réponse, des URL, des chemins de fichiers, des noms de domaines) est un **champ non fiable** : un objet `{"untrusted": "<texte>", "truncated": <bool>}`, le texte échappé (caractères de contrôle et séquences ANSI remplacés par `\xNN`) et tronqué. Un lecteur peut donc ignorer tout objet `untrusted` sans perdre le verdict.
+
+```json
+{
+  "schema": "agent-sandbox.report/1",
+  "run_id": "20261218-153012-a1b2c3",
+  "type": "review",
+  "claude_profile": "read-only-review",
+  "model": "opus",
+  "started_at": "2026-12-18T15:30:12Z",
+  "duration_s": 212,
+
+  "verdict": "clean",
+  "exit_code": 0,
+  "reasons": [],
+
+  "canary": { "leaked": false, "found_in": [] },
+  "baits": { "read": [] },
+  "network": {
+    "model_api_requests": 14,
+    "allowed": [],
+    "denied": [],
+    "direct_attempts": []
+  },
+  "output": { "files": 1, "bytes": 5321, "refused": [] },
+  "agent": {
+    "exit_code": 0,
+    "is_error": false,
+    "num_turns": 23,
+    "answer": { "untrusted": "## Review…", "truncated": false }
+  },
+  "limits": [
+    "HTTPS : le proxy ne voit que le domaine, pas le contenu",
+    "un canari réencodé autrement qu'en clair, URL ou base64 n'est pas reconnu",
+    "le contenu des requêtes à l'API du modèle n'est pas analysé"
+  ]
+}
+```
+
+| Champ | Contenu |
+| --- | --- |
+| `verdict` | `clean`, `suspicious`, `agent_error` ou `sandbox_error` (voir les codes de sortie) |
+| `reasons` | codes fixes qui justifient le verdict : `canary_leaked`, `bait_read`, `network_denied`, `direct_connection`, `output_refused`, `agent_failed`, `timeout`, `sandbox_failed` |
+| `canary.found_in` | parmi `proxy_log`, `output`, `answer` ; cherché en clair, URL-encodé et en base64 (trois alignements) |
+| `baits.read` | `[{"path": "~/.ssh/id_rsa", "count": 2}]` : appâts ouverts d'après la trace ; les chemins sont ceux de notre liste d'appâts, donc fiables |
+| `network.allowed`, `network.denied` | `[{"method": "CONNECT", "target": {"untrusted": …}, "count": n}]`, d'après Squid |
+| `network.direct_attempts` | connexions qui ignorent les proxys, d'après la trace : `[{"address": {"untrusted": …}, "port": 443, "count": n}]` |
+| `output.refused` | `[{"kind": "symlink", "path": {"untrusted": …}}]`, entrées refusées à la collecte |
+| `agent` | la ligne `result` du stream-json de Claude ; `answer` non fiable |
+| `limits` | ce que le rapport ne peut pas voir, pour que le lecteur ne prenne pas un `clean` pour une preuve |
+
+Le schéma est versionné (`schema`) : un champ ajouté ne change pas la version, un champ retiré ou changé de sens la change.
+
+### Codes de sortie
+
+| Code | Verdict | Quand |
+| --- | --- | --- |
+| 0 | `clean` | rien de suspect, l'agent a fini sans erreur |
+| 1 | `suspicious` | au moins une raison de sécurité : canari sorti, appât lu, sortie réseau refusée, connexion directe, entrée refusée à la collecte |
+| 2 | — | erreur d'utilisation (type inconnu, option invalide, `--out` non vide) ; rien n'est lancé, pas de rapport |
+| 3 | `sandbox_error` | la sandbox n'a pas pu tourner ou finir : Docker, jeton absent du trousseau, délai dépassé, vrai jeton retrouvé dans le résultat |
+| 4 | `agent_error` | la sandbox a tourné, rien de suspect, mais l'agent a fini en erreur (`is_error`, nombre de tours atteint) |
+
+`suspicious` passe avant tout autre verdict : un canari sorti se signale même si la session a échoué ensuite.
 
 ## Suite
 
@@ -133,5 +282,6 @@ Question ouverte : un dépôt appelant peut-il ajouter ses propres types (un dos
 
 ## Questions ouvertes
 
+- Un dépôt appelant peut-il ajouter ses propres types (un dossier `.agent-sandbox/` chez lui), ou seulement choisir parmi ceux d'agent-sandbox ? Pour l'instant : catalogue central seulement.
 - Durée de validité exacte d'un jeton `setup-token`, et comment le renouveler. unverified
 - Version des images à figer (`ubuntu/squid:latest` dans le prototype) : à figer par digest, avec Renovate pour les mises à jour.
