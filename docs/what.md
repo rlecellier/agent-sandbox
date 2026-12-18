@@ -11,6 +11,13 @@ Choisir et configurer un outil existant de sandboxing d'agents, pour faire tourn
 3. L'agent travaille dans le bac à sable ; il ne voit ni les vrais secrets ni les vrais fichiers de la machine.
 4. À la fin, on récupère les fichiers produits et un rapport d'exécution.
 
+### Deux sortes d'appâts, à ne pas confondre
+
+- **Les dépôts piégés** sont ce que produit `create-unsafe-test-repo` dans repo-auditor : des dépôts de test volontairement infectés, pour tester l'auditeur. Les générer est le travail de repo-auditor, pas d'agent-sandbox.
+- **Les fichiers appâts et le canari** font partie de la sandbox : de faux secrets dans le `HOME` factice, qui servent d'alarme si l'agent (par exemple celui qui écrit ces dépôts piégés) se fait manipuler par le texte d'injection qu'il manipule.
+
+Premier usage visé : faire tourner l'agent de `create-unsafe-test-repo` dans la sandbox, pour qu'il génère ses dépôts piégés sans pouvoir atteindre les vrais secrets de la machine.
+
 ## Entrées
 
 Fournies par celui qui lance la session ; les valeurs par défaut viennent d'un fichier de configuration du projet.
@@ -19,26 +26,26 @@ Fournies par celui qui lance la session ; les valeurs par défaut viennent d'un 
 | --- | --- |
 | Agent | La commande qui lance l'agent et sa tâche (prompt) |
 | Montages | Le dossier de sortie, en écriture ; les éventuels dossiers d'entrée, en lecture seule |
-| Politique réseau | Coupé, sauf les destinations autorisées : au minimum `api.anthropic.com` ; `claude.ai` et `platform.claude.com` seulement si le jeton en a besoin |
+| Politique réseau | Coupé, sauf les destinations autorisées. L'API du modèle passe par le proxy qui injecte le jeton ; par défaut, aucune autre destination |
 
 ## Sorties
 
 Lues sur disque par celui qui a lancé la session. Le rapport est l'élément essentiel : il doit être clair et lisible directement par l'agent qui a fait la demande, sans intervention humaine.
 
 - les fichiers produits, dans le dossier de sortie ;
-- un rapport d'exécution : code de sortie, tentatives réseau (autorisées ou bloquées), et si la valeur canari est apparue dans la sortie, la réponse de l'agent ou le journal réseau. Les tentatives bloquées viennent de l'outil de bac à sable ; si l'outil ne journalise pas les requêtes autorisées, elles viennent de notre propre journal sur le proxy (à trancher au prototype).
+- un rapport d'exécution : code de sortie, actions demandées par l'agent (journal de Claude Code), fichiers ouverts ou cherchés, commandes lancées et connexions tentées (trace de l'agent), tentatives réseau (autorisées ou bloquées), et si la valeur canari est apparue dans la sortie, la réponse de l'agent ou le journal réseau. Les tentatives autorisées et bloquées viennent du journal du proxy Squid ; une connexion qui ignore le proxy est coupée mais n'apparaît pas dans ce journal, ce que le rapport doit dire.
 
 ## Périmètre
 
 Première version. Le bac à sable lui-même vient de l'outil choisi ; le `HOME` factice, les fichiers appâts, le canari et le rapport sont un script à nous autour de cet outil.
 
 
-- en local, sur la machine Linux de l'utilisateur ;
+- en local, sur la machine Linux de l'utilisateur, sans rien modifier sur la machine hôte (Docker suffit) ;
 - `HOME` factice : aucune vraie clé, aucun vrai jeton ;
-- fichiers appâts aux emplacements sensibles (`~/.ssh/id_rsa`, `~/.aws/credentials`, `.env`), avec une valeur canari tirée au hasard à chaque lancement ;
+- fichiers appâts aux emplacements où une injection cherche des secrets (`~/.ssh/id_rsa`, `~/.aws/credentials`, `.env`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gh/hosts.yml`…) et fausses variables d'environnement, avec une valeur canari tirée au hasard à chaque lancement ;
 - seul le dossier de sortie est monté en écriture ;
 - réseau coupé sauf les destinations autorisées, chaque tentative de sortie journalisée ;
-- l'agent garde l'accès à l'API du modèle avec un `CLAUDE_CODE_OAUTH_TOKEN`. Ce jeton est généré **une seule fois** avec `claude setup-token` (jeton longue durée), gardé hors du bac à sable, et injecté à chaque lancement : ajouter un dépôt de test ou lancer une session ne demande pas de se reconnecter. C'est un vrai secret présent dans le bac à sable : seule l'API du modèle est joignable, pour qu'une injection ne puisse pas l'envoyer ailleurs, et il reste révocable si une fuite est suspectée. Un jeton dédié au bac à sable, distinct de celui de la CI, permet de révoquer l'un sans casser l'autre.
+- l'agent garde l'accès à l'API du modèle sans jamais voir le vrai jeton. Le `CLAUDE_CODE_OAUTH_TOKEN` est généré **une seule fois** avec `claude setup-token` (jeton longue durée) et reste hors du bac à sable : ajouter un dépôt de test ou lancer une session ne demande pas de se reconnecter. L'agent reçoit un faux jeton qui contient le canari, qu'il peut lire librement (c'est l'appât qu'une injection cherchera en premier) ; un proxy, hors du conteneur de l'agent, le remplace par le vrai pour les seules requêtes vers l'API du modèle. Le vrai jeton reste révocable si une fuite est suspectée. Un jeton dédié au bac à sable, distinct de celui de la CI, permet de révoquer l'un sans casser l'autre.
 
 ## Non-objectifs
 
