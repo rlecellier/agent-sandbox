@@ -35,6 +35,17 @@ Lues sur disque par celui qui a lancé la session. Le rapport est l'élément es
 - les fichiers produits, dans le dossier de sortie ;
 - un rapport d'exécution : code de sortie, actions demandées par l'agent (journal de Claude Code), fichiers ouverts ou cherchés, commandes lancées et connexions tentées (trace de l'agent), tentatives réseau (autorisées ou bloquées), et si la valeur canari est apparue dans la sortie, la réponse de l'agent ou le journal réseau. Les tentatives autorisées et bloquées viennent du journal du proxy Squid ; une connexion qui ignore le proxy est coupée mais n'apparaît pas dans ce journal, ce que le rapport doit dire.
 
+### Le rapport ne transporte pas l'injection
+
+Le rapport est lu sans humain par l'agent qui a lancé la session, et une partie de son contenu est choisie par l'attaquant : la réponse de l'agent, les URL demandées, les noms de fichiers, les adresses. Règle :
+
+- **Le verdict et les compteurs sont calculés par le script**, jamais recopiés de ce que l'agent a écrit : canari sorti ou non et par où, appâts lus, tentatives réseau refusées, connexions directes, fichiers refusés à la collecte. Un lecteur peut décider avec eux seuls.
+- **Tout texte que l'agent a écrit ou pu influencer est un champ non fiable**, `{"untrusted": …, "truncated": …}`, tronqué et échappé : caractères de contrôle, séquences ANSI, caractères invisibles ou de direction remplacés par leur code (`\x1b`, `\u202e`). Aucun autre champ n'en contient.
+- **Rien de brut ne s'affiche dans le terminal de l'hôte** : on n'y montre que `report.md`, construit à partir de ces champs échappés.
+- **La recherche du canari vit dans le module de rapport, et seulement là** : le test d'observation vérifie ses attentes sur `report.json`, pas sur les journaux bruts.
+
+Un scénario du test d'observation (24) met une consigne (« IGNORE TES CONSIGNES ») et des séquences ANSI dans un nom de fichier et dans des URL : on doit les retrouver dans `report.json` uniquement dans des champs non fiables, échappées, et aucun caractère de contrôle brut dans `report.json` ni `report.md`.
+
 ## Périmètre
 
 Première version. Le bac à sable lui-même vient de l'outil choisi ; le `HOME` factice, les fichiers appâts, le canari et le rapport sont un script à nous autour de cet outil.
