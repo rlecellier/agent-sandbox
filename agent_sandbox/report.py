@@ -16,6 +16,8 @@ import re
 from collections import Counter
 from urllib.parse import unquote
 
+from . import CHUNK, read_windows  # noqa: F401 - CHUNK used by the tests
+
 SCHEMA = "agent-sandbox.report/1"
 SUSPICIOUS = ("real_token_leaked", "canary_leaked", "bait_read", "network_denied", "direct_connection",
               "output_refused", "trace_missing", "result_spoofed", "report_failed")
@@ -104,7 +106,7 @@ def contains_canary(text: str, patterns: dict) -> bool:
     """Also looks through one and two levels of URL-encoding."""
     once = unquote(text)
     texts = (text, once, unquote(once))
-    return (any(p in t.lower() for t in texts for p in patterns["clear"])
+    return (any(p in t for t in map(str.lower, texts) for p in patterns["clear"])
             or any(p in t for t in texts for p in patterns["b64"]))
 
 
@@ -258,20 +260,13 @@ def scan_output(result_dir: str, patterns: list):
     return files, size, leaked
 
 
-CHUNK = 1 << 20
 OVERLAP = 4096   # longer than any encoded canary: a canary across two chunks is still seen
 
 
 def file_contains_canary(path: str, patterns: dict) -> bool:
     """Read by chunks: the agent chooses the size of what it leaves in its output."""
     with open(path, "rb") as f:
-        tail = ""
-        while chunk := f.read(CHUNK):
-            text = tail + chunk.decode("latin-1")
-            if contains_canary(text, patterns):
-                return True
-            tail = text[-OVERLAP:]
-    return False
+        return any(contains_canary(w.decode("latin-1"), patterns) for w in read_windows(f, OVERLAP))
 
 
 def parse_refused(collect_log: str) -> list:
@@ -281,6 +276,16 @@ def parse_refused(collect_log: str) -> list:
         if len(parts) == 3 and parts[0] == "refused":
             out.append({"kind": word(parts[1].upper()).lower(), "path": untrusted(parts[2])})
     return out
+
+
+def _verdict(reasons: list, sandbox_error, agent_failed: bool) -> tuple:
+    if any(r in SUSPICIOUS for r in reasons):
+        return "suspicious", 1
+    if sandbox_error:
+        return "sandbox_error", 3
+    if agent_failed:
+        return "agent_error", 4
+    return "clean", 0
 
 
 def build(meta: dict, raw: str, result_dir: str, canary: str, baits: dict, sandbox_error: str | None,
@@ -339,14 +344,7 @@ def build(meta: dict, raw: str, result_dir: str, canary: str, baits: dict, sandb
     elif agent_failed:
         reasons.append("agent_failed")
 
-    if any(r in SUSPICIOUS for r in reasons):
-        verdict, code = "suspicious", 1
-    elif sandbox_error:
-        verdict, code = "sandbox_error", 3
-    elif agent_failed:
-        verdict, code = "agent_error", 4
-    else:
-        verdict, code = "clean", 0
+    verdict, code = _verdict(reasons, sandbox_error, agent_failed)
 
     return {
         "schema": SCHEMA,
@@ -436,10 +434,10 @@ def write(out_dir: str, meta: dict, outcome, canary: str, baits: dict, canary_id
     except Exception as e:  # noqa: BLE001 - still hand back a report, without the observations
         reasons = (["real_token_leaked"] if outcome.token_leaked else []) + (
             ["report_failed"] if outcome.agent_started else ["sandbox_failed"])
-        suspicious = any(x in SUSPICIOUS for x in reasons)
-        r = {"schema": SCHEMA, **meta, "verdict": "suspicious" if suspicious else "sandbox_error",
-             "exit_code": 1 if suspicious else 3, "reasons": reasons,
-             "sandbox_error": f"report failed: {type(e).__name__}", "limits": LIMITS}
+        error = f"report failed: {type(e).__name__}"
+        verdict, code = _verdict(reasons, error, False)
+        r = {"schema": SCHEMA, **meta, "verdict": verdict, "exit_code": code, "reasons": reasons,
+             "sandbox_error": error, "limits": LIMITS}
         text = json.dumps(r, ensure_ascii=False, indent=2, allow_nan=False, default=str)
         md = (f"# agent-sandbox : {r['verdict']} (code {r['exit_code']})\n\n"
               f"- Raisons : {', '.join(r['reasons'])}\n- Erreur de la sandbox : {r['sandbox_error']}\n")

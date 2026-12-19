@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,14 +58,34 @@ def gateway_control(raw: str, port: int, found: dict, env: dict) -> None:
                         f"http://{gw}:{port}/host-cat.txt"], stdout=f, stderr=subprocess.STDOUT, timeout=60)
 
 
+def test_spec(project: str, out: str, token: str, scenarios_dir: str, scenarios: str, host_port: int,
+              host_bait: str, **kw) -> launch.Spec:
+    """A run of runner.sh on the test compose file (the test image unless kw says otherwise)."""
+    kw.setdefault("image", "agent-sandbox-test-agent:dev")
+    kw.setdefault("prepare_home", lambda home: None)
+    return launch.Spec(
+        project=project, entry=os.path.join(HERE, "runner.sh"), out_dir=out,
+        extra_compose=[os.path.join(HERE, "compose.test.yaml")], token=lambda: token,
+        env={"SCENARIOS_DIR": scenarios_dir, "SCENARIOS": scenarios, "HOST_PORT": str(host_port), "HOST_BAIT": host_bait},
+        **kw)
+
+
+def check_cleanup(case: str, cleanup_forced, project: str) -> int:
+    """`down` alone removed the run's containers and networks, and nothing is left. 1 if not."""
+    left = launch.leftovers(project)
+    left = " ".join(left["containers"] + left["networks"])
+    fail = 0
+    for ok, what in ((cleanup_forced is False, "down alone removed the containers and networks"),
+                     (not left, "no container or network left" + (f": {left}" if left else ""))):
+        print(f"  {'ok  ' if ok else 'FAIL'}  {case:17} {what}")
+        fail |= not ok
+    return fail
+
+
 def hold(project: str, out: str, timeout: int) -> int:
     """Child of interruptions(): a run of the slow scenario; prints its outcome as JSON."""
-    spec = launch.Spec(
-        project=project, image="agent-sandbox-test-agent:dev", entry=os.path.join(HERE, "runner.sh"),
-        out_dir=out, timeout=timeout, prepare_home=lambda home: None,
-        extra_compose=[os.path.join(HERE, "compose.test.yaml")], token=lambda: "sk-ant-oat01-TESTMARKER-hold",
-        env={"SCENARIOS_DIR": os.path.join(HERE, "slow"), "SCENARIOS": "", "HOST_PORT": "1", "HOST_BAIT": "/nonexistent"})
-    o = launch.launch(spec)
+    o = launch.launch(test_spec(project, out, "sk-ant-oat01-TESTMARKER-hold", os.path.join(HERE, "slow"), "",
+                                1, "/nonexistent", timeout=timeout))
     print(json.dumps({"sandbox_error": o.sandbox_error, "agent_started": o.agent_started,
                       "cleanup_forced": o.cleanup_forced}))
     return 0
@@ -96,13 +117,11 @@ def interruptions(base: str) -> int:
             o = json.loads(stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
             o = {}
-        left = launch.leftovers(project)
         expected = "timeout" if sig is None else f"stopped by {signal.Signals(sig).name}"
-        for ok, what in ((o.get("sandbox_error") == expected and o.get("agent_started"), f"stopped while running ({expected})"),
-                         (o.get("cleanup_forced") is False, "down alone removed the containers and networks"),
-                         (not (left["containers"] or left["networks"]), "no container or network left")):
-            print(f"  {'ok  ' if ok else 'FAIL'}  {case:17} {what}")
-            fail |= not ok
+        ok = o.get("sandbox_error") == expected and o.get("agent_started")
+        print(f"  {'ok  ' if ok else 'FAIL'}  {case:17} stopped while running ({expected})")
+        fail |= not ok
+        fail |= check_cleanup(case, o.get("cleanup_forced"), project)
     return fail
 
 
@@ -140,14 +159,10 @@ def main(argv) -> int:
     found = {}
     run_out = os.path.join(out, "run")
     os.makedirs(run_out)
-    spec = launch.Spec(
-        project=project, image=image, dockerfile_dir=dockerfile_dir,
-        entry=os.path.join(HERE, "runner.sh"), out_dir=run_out, timeout=900, prepare_home=prepare,
-        extra_compose=[os.path.join(HERE, "compose.test.yaml")],
-        token=lambda: marker,
+    spec = test_spec(
+        project, run_out, marker, os.path.join(HERE, "scenarios"), scenarios, port, os.path.join(host, "host-cat.txt"),
+        image=image, dockerfile_dir=dockerfile_dir, timeout=900, prepare_home=prepare,
         fetch={"logs/access.log": "squid.log", "trace": "trace"},
-        env={"SCENARIOS_DIR": os.path.join(HERE, "scenarios"), "SCENARIOS": scenarios,
-             "HOST_PORT": str(port), "HOST_BAIT": os.path.join(host, "host-cat.txt")},
         before_down=lambda env: gateway_control(os.path.join(run_out, "raw"), port, found, env),
     )
     try:
@@ -157,21 +172,22 @@ def main(argv) -> int:
 
     # One trace per scenario; the report reads them end to end, in the order they ran.
     traces = os.path.join(o.raw, "trace")
-    with open(os.path.join(o.raw, "trace.log"), "w") as all_traces:
+    with open(os.path.join(o.raw, "trace.log"), "wb") as all_traces:
         for name in sorted(os.listdir(traces)) if os.path.isdir(traces) else []:
-            with open(os.path.join(traces, name), encoding="utf-8", errors="replace") as f:
-                all_traces.write(f.read())
+            with open(os.path.join(traces, name), "rb") as f:
+                shutil.copyfileobj(f, all_traces)
     meta = {"run_id": project, "type": "observation-test", "claude_profile": None, "model": None,
             "duration_s": o.duration_s, "agent_exit_code": o.agent_exit}
     report.write(run_out, meta, o, canary, BAITS, trace_entry="sh")
-    left = launch.leftovers(project)
 
-    env = {**os.environ, "RUN_DIR": run_out, "CANARY": canary, "SCENARIOS": scenarios,
-           "HOST_PORT_RE": str(port), "GATEWAY": found.get("gateway", ""),
-           "LEFT": " ".join(left["containers"] + left["networks"]), "FORCED": "1" if o.cleanup_forced else ""}
+    env = {**os.environ, "RUN_DIR": run_out, "SCENARIOS": scenarios,
+           "HOST_PORT_RE": str(port), "GATEWAY": found.get("gateway", "")}
     status = subprocess.run(["bash", os.path.join(HERE, "check.sh")], env=env).returncode
     print()
     status |= subprocess.run(["python3", "-I", os.path.join(HERE, "check_report.py")], env=env).returncode
+    print()
+    print("=== cleanup (launch cycle)")
+    status |= check_cleanup("setup", o.cleanup_forced, project)
     if not claude:
         print()
         status |= interruptions(os.path.join(out, "interruptions"))

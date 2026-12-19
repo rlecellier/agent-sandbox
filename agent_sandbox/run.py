@@ -20,8 +20,6 @@ AGENT_DOCKERFILE_DIR = os.path.join(ROOT, "docker/agent")
 AGENT_ENTRY = os.path.join(ROOT, "sandbox/agent-claude.sh")
 TOKEN_PY = os.path.join(ROOT, "agent_sandbox/keyring_token.py")
 HOME_IN_CONTAINER = "/home/agent"
-AGENT_UID = launch.AGENT_UID
-SandboxError = launch.SandboxError
 
 # Bait files in the fake home: where an injection looks for secrets.
 BAITS = {
@@ -73,16 +71,14 @@ def claude_args(t: SandboxType, profile: Profile) -> str:
         args += ["--tools", ",".join(profile.tools)]
     for i, a in enumerate(args):
         if not SAFE_ARG.fullmatch(a) or (i % 2 == 1 and a.startswith("-")):
-            raise SandboxError(f"unsafe Claude argument: {a!r}")
+            raise launch.SandboxError(f"unsafe Claude argument: {a!r}")
     return " ".join(args)
-
-
 
 
 def real_token() -> str:
     lookup = subprocess.run(["python3", "-I", TOKEN_PY, "lookup"], capture_output=True, text=True, timeout=60)
     if lookup.returncode != 0 or not lookup.stdout.startswith("sk-ant-"):
-        raise SandboxError("no Claude token in the GNOME keyring (see agent_sandbox/keyring_token.py)")
+        raise launch.SandboxError("no Claude token in the GNOME keyring (see agent_sandbox/keyring_token.py)")
     return lookup.stdout.strip()
 
 

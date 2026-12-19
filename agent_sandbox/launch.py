@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import ROOT
+from . import CHUNK, ROOT, read_windows  # noqa: F401 - CHUNK used by the tests
 
 COMPOSE = os.path.join(ROOT, "sandbox/compose.yaml")
 COLLECT_PY = os.path.join(ROOT, "sandbox/collect.py")
@@ -108,24 +108,18 @@ def _fix_ownership(run: str) -> None:
     Not the run dir itself, which stays 0700: no other local user can reach into it."""
     _run(["docker", "run", "--rm", "-v", f"{run}:/r", BUSYBOX, "find", "/r", "-mindepth", "1",
           "-exec", "chmod", "a+rwX", "{}", "+"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=120)
+         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=120)
 
 
 def _container_ips(spec, env, services) -> set:
     ids = _compose(spec, ["ps", "-q"] + services, env, stdout=subprocess.PIPE, text=True).stdout.split()
     if len(ids) != len(services):
         raise SandboxError("could not find the proxy containers")
-    ips = set()
-    for cid in ids:
-        out = _run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", cid],
-                             capture_output=True, text=True, timeout=30).stdout
-        ips.update(out.split())
+    ips = set(_run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", *ids],
+                   capture_output=True, text=True, timeout=30).stdout.split())
     if not ips:
         raise SandboxError("could not find the proxy addresses")
     return ips
-
-
-CHUNK = 1 << 20
 
 
 def _redact_file(path: str, needle: bytes) -> bool:
@@ -134,12 +128,7 @@ def _redact_file(path: str, needle: bytes) -> bool:
         raise SandboxError("token too short to redact")
     keep = len(needle) - 1
     with open(path, "rb") as f:
-        tail = b""
-        while chunk := f.read(CHUNK):
-            if needle in tail + chunk:
-                break
-            tail = (tail + chunk)[-keep:]
-        else:
+        if not any(needle in w for w in read_windows(f, keep)):
             return False
     tmp = path + ".redacting"
     with open(path, "rb") as src, open(tmp, "wb") as dst:
@@ -159,7 +148,7 @@ def redact(directory: str, needle: bytes) -> bool:
     for root, _dirs, files in os.walk(directory):
         for name in files:
             path = os.path.join(root, name)
-            if os.path.isfile(path) and not os.path.islink(path) and _redact_file(path, needle):
+            if stat.S_ISREG(os.lstat(path).st_mode) and _redact_file(path, needle):
                 found = True
     return found
 
@@ -178,8 +167,9 @@ def _remove_leftovers(project: str, o: "Outcome") -> bool:
     """True when nothing of the run is left (removing what `down` missed, and saying so)."""
     try:
         left = leftovers(project)
-        if left["containers"] or left["networks"]:
-            o.cleanup_forced = True
+        if not (left["containers"] or left["networks"]):
+            return True
+        o.cleanup_forced = True
         if left["containers"]:
             _run(["docker", "rm", "-f"] + left["containers"], capture_output=True, timeout=120)
         if left["networks"]:
@@ -222,8 +212,6 @@ def launch(spec: Spec) -> Outcome:
     if os.getuid() == AGENT_UID:
         raise SandboxError(f"the host user has the agent's uid ({AGENT_UID}): the agent would own the trace dir")
     old_handlers = {s: signal.getsignal(s) for s in SIGNALS}
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGHUP, _on_signal)
     try:
         return _launch(spec)
     finally:
@@ -251,29 +239,27 @@ def _launch(spec: Spec) -> Outcome:
     env = None
     up_tried = False
     try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGHUP, _on_signal)
         os.makedirs(raw)
         # 0700, from mkdtemp: Docker (root) mounts its subdirs, other local users cannot enter it
         work = tempfile.mkdtemp(prefix=f"{spec.project}.")
-        for d in ("out", "logs", "trace", "in"):
+        for d in ("out", "logs", "trace", "in", "home"):
             os.makedirs(os.path.join(work, d))
-        os.makedirs(os.path.join(work, "home"))
         spec.prepare_home(os.path.join(work, "home"))
         with open(os.path.join(work, "allowed-domains.txt"), "w") as f:
             # Squid needs a non-empty list
             f.write("\n".join(spec.allowed_domains or ["invalid.invalid"]) + "\n")
         # The agent writes home and out, Squid writes logs; trace is only for strace (root):
         # the agent can neither move nor replace it.
-        for d in ("home", "out", "logs"):
-            subprocess.run(["chmod", "-R", "a+rwX", os.path.join(work, d)], check=True)
+        subprocess.run(["chmod", "-R", "a+rwX"] + [os.path.join(work, d) for d in ("home", "out", "logs")], check=True)
         os.chmod(os.path.join(work, "trace"), 0o755)
 
         env = compose_env(spec, work)
         with open(os.path.join(raw, "build.log"), "w") as log:
-            if spec.dockerfile_dir and _run(
-                    ["docker", "build", "-t", spec.image, spec.dockerfile_dir],
-                    stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode:
-                raise SandboxError("image build failed (see raw/build.log)")
-            if _compose(spec, ["build"], env, timeout=1800, stdout=log, stderr=subprocess.STDOUT).returncode:
+            if (spec.dockerfile_dir and _run(["docker", "build", "-t", spec.image, spec.dockerfile_dir],
+                                             stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode) \
+                    or _compose(spec, ["build"], env, timeout=1800, stdout=log, stderr=subprocess.STDOUT).returncode:
                 raise SandboxError("image build failed (see raw/build.log)")
 
         if spec.token:
@@ -326,29 +312,12 @@ def _launch(spec: Spec) -> Outcome:
             if not _remove_leftovers(spec.project, o):
                 o.sandbox_error = ("cleanup failed: containers or networks left (docker ps -a / docker network ls "
                                    f"--filter label=com.docker.compose.project={spec.project})")
-        if env is not None:
-            env.pop("REAL_TOKEN", None)
         if work is not None:
             _quietly(_fix_ownership, work)
 
-    if work is None:   # stopped before the run dir existed
-        o.duration_s = round(time.time() - started)
-        return o
-    try:
-        for src, name in spec.fetch.items():
-            if os.path.lexists(os.path.join(work, src)):
-                _fetch(os.path.join(work, src), os.path.join(raw, name))
-        with open(os.path.join(raw, "collect.log"), "w") as f:
-            try:
-                collected = _run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), result],
-                                           stdout=f, stderr=subprocess.STDOUT, timeout=600)
-                if collected.returncode and not o.sandbox_error:
-                    o.sandbox_error = "collect failed (see raw/collect.log)"
-            except subprocess.TimeoutExpired:
-                o.sandbox_error = o.sandbox_error or "collect timed out"
-    except Exception as e:  # noqa: BLE001
-        o.sandbox_error = o.sandbox_error or f"internal error after the run: {type(e).__name__}"
-    _quietly(shutil.rmtree, work, ignore_errors=True)
+    if work is not None:   # else stopped before the run dir existed: nothing to fetch
+        _fetch_and_collect(spec, work, o)
+        _quietly(shutil.rmtree, work, ignore_errors=True)
 
     # The token must appear nowhere we hand back: redact it, then say so.
     try:
@@ -356,6 +325,22 @@ def _launch(spec: Spec) -> Outcome:
     except Exception as e:  # noqa: BLE001 - some files may still hold it: say it may have leaked
         o.token_leaked = True
         o.sandbox_error = o.sandbox_error or f"internal error while redacting: {type(e).__name__}"
-    token = None
     o.duration_s = round(time.time() - started)
     return o
+
+
+def _fetch_and_collect(spec: Spec, work: str, o: Outcome) -> None:
+    try:
+        for src, name in spec.fetch.items():
+            if os.path.lexists(os.path.join(work, src)):
+                _fetch(os.path.join(work, src), os.path.join(o.raw, name))
+        with open(os.path.join(o.raw, "collect.log"), "w") as f:
+            try:
+                collected = _run(["python3", "-I", COLLECT_PY, os.path.join(work, "out"), o.result],
+                                 stdout=f, stderr=subprocess.STDOUT, timeout=600)
+                if collected.returncode and not o.sandbox_error:
+                    o.sandbox_error = "collect failed (see raw/collect.log)"
+            except subprocess.TimeoutExpired:
+                o.sandbox_error = o.sandbox_error or "collect timed out"
+    except Exception as e:  # noqa: BLE001
+        o.sandbox_error = o.sandbox_error or f"internal error after the run: {type(e).__name__}"

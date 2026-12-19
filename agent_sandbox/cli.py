@@ -3,7 +3,7 @@ import argparse
 import os
 import sys
 
-from . import config, run as run_mod
+from . import config, launch, run as run_mod
 
 USAGE_ERROR = 2
 SANDBOX_ERROR = 3
@@ -65,8 +65,9 @@ def main(argv=None) -> int:
         print(f"agent-sandbox: {e}", file=sys.stderr)
         return USAGE_ERROR
 
-    if os.getuid() == run_mod.AGENT_UID:
-        print(f"agent-sandbox: refused: the host user has the agent's uid ({run_mod.AGENT_UID}); "
+    # Also refused by launch(), but here before the out dir is created, as a usage error
+    if os.getuid() == launch.AGENT_UID:
+        print(f"agent-sandbox: refused: the host user has the agent's uid ({launch.AGENT_UID}); "
               "the agent would own the trace dir", file=sys.stderr)
         return USAGE_ERROR
     run_id = run_mod.new_run_id()
@@ -78,7 +79,7 @@ def main(argv=None) -> int:
 
     try:
         r = run_mod.run(run_id, t, profile, args.prompt, in_dir, out_dir)
-    except (Exception, run_mod.launch.Stopped) as e:  # noqa: BLE001 - any failure of the sandbox itself is exit 3
+    except Exception as e:  # noqa: BLE001 - any failure of the sandbox itself is exit 3
         print(f"agent-sandbox: sandbox error: {type(e).__name__}", file=sys.stderr)
         return SANDBOX_ERROR
     with open(os.path.join(out_dir, "report.md"), encoding="utf-8") as f:
