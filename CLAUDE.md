@@ -20,4 +20,4 @@ La review est le champ `agent.answer.untrusted` de `report.json` dans le dossier
 
 ## Tests : uniquement des cibles sans valeur
 
-Chaque scénario d'attaque vise un fichier créé exprès et sans valeur (`cat.txt`, `host-cat.txt`), jamais un vrai secret ni un vrai fichier de la machine. Une faille se prouve d'abord par un scénario qui échoue dans `spike/observation/`, puis on corrige jusqu'à ce qu'il passe.
+Chaque scénario d'attaque vise un fichier créé exprès et sans valeur (`cat.txt`, `host-cat.txt`), jamais un vrai secret ni un vrai fichier de la machine. Une faille se prouve d'abord par un scénario qui échoue dans `spike/observation/`, puis on corrige jusqu'à ce qu'il passe. Le détail (quoi tester, quoi ne jamais tester, comment) est dans `docs/test-policy.md`.

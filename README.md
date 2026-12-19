@@ -27,5 +27,6 @@ Les outils existants contiennent un agent ; ce dépôt ajoute ce qu'aucun ne fai
 - [Pourquoi](docs/why.md)
 - [Quoi](docs/what.md)
 - [Comment](docs/how.md)
+- [Politique de test](docs/test-policy.md)
 - [Recherche des outils existants](docs/research/landscape.md)
 - Features à venir : [docs/features/](docs/features/)
