@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks the observation run through the report module (agent_sandbox/report.py), the way
-agent-sandbox run reads a session: one report per scenario trace. Needs RUN_DIR.
+agent-sandbox run reads a session: one report per scenario trace. Needs RUN_DIR (the launch's out dir).
 
   python3 -I check_report.py
 """
@@ -18,7 +18,7 @@ fail = 0
 
 def trace(name: str) -> str:
     try:
-        with open(os.path.join(RUN_DIR, "trace", f"{name}.log"), encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(RUN_DIR, "raw", "trace", f"{name}.log"), encoding="utf-8", errors="replace") as f:
             return f.read()
     except FileNotFoundError:
         return ""

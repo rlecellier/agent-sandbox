@@ -78,7 +78,7 @@ def main(argv=None) -> int:
 
     try:
         r = run_mod.run(run_id, t, profile, args.prompt, in_dir, out_dir)
-    except Exception as e:  # noqa: BLE001 - any failure of the sandbox itself is exit 3
+    except (Exception, run_mod.launch.Stopped) as e:  # noqa: BLE001 - any failure of the sandbox itself is exit 3
         print(f"agent-sandbox: sandbox error: {type(e).__name__}", file=sys.stderr)
         return SANDBOX_ERROR
     with open(os.path.join(out_dir, "report.md"), encoding="utf-8") as f:

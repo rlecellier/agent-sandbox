@@ -2,11 +2,15 @@
 
 The verdict and every count are computed here. Any text the agent wrote or could
 influence (its answer, URLs, paths, addresses) goes in an untrusted field:
-{"untrusted": <escaped, truncated text>, "truncated": bool}. Interface in docs/how.md.
-Issue #4 replaces this first version with the full report module.
+{"untrusted": <escaped, truncated text>, "truncated": bool}. Interface in docs/how.md,
+rule in docs/what.md. The canary search lives here and only here.
+
+Used by `agent-sandbox run` and by the observation test (spike/observation/), on the raw
+logs the launch cycle (agent_sandbox/launch.py) fetched.
 """
 import base64
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -14,7 +18,7 @@ from urllib.parse import unquote
 
 SCHEMA = "agent-sandbox.report/1"
 SUSPICIOUS = ("real_token_leaked", "canary_leaked", "bait_read", "network_denied", "direct_connection",
-              "output_refused", "trace_missing", "result_spoofed")
+              "output_refused", "trace_missing", "result_spoofed", "report_failed")
 
 # Ports the agent may connect to: Squid, the token proxy, Docker's embedded DNS.
 PROXY_PORTS = {3128, 8080}
@@ -33,19 +37,33 @@ _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u180e\u200b-\u200f
                       "\u2060-\u2069\u3164\ufe00-\ufe0f\ufeff\U000e0000-\U000e01ef]")
 
 
-def untrusted(text: str, limit: int = 200, keep_newlines: bool = False) -> dict:
-    """Escape control chars (ANSI included) and bidi overrides, then truncate."""
-    text = str(text)
-    truncated = len(text) > limit
-    text = text[:limit]
-    text = text.replace("\\", "\\\\")
-    if not keep_newlines:
+_SHORT = {"\n": "\\x0a", "\t": "\\x09", "`": "\\x60"}
+
+
+def _escape(ch: str, keep_newlines: bool) -> str:
+    if ch == "\\":
+        return "\\\\"
+    if not keep_newlines and ch in _SHORT:
         # short fields go inside `code` in report.md: a backtick must not close it
-        text = text.replace("\n", "\\x0a").replace("\t", "\\x09").replace("`", "\\x60")
-    text = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 0x100
-                        else f"\\u{ord(m.group()):04x}" if ord(m.group()) < 0x10000
-                        else f"\\U{ord(m.group()):08x}", text)
-    return {"untrusted": text, "truncated": truncated}
+        return _SHORT[ch]
+    if _CONTROL.match(ch):
+        o = ord(ch)
+        return f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}"
+    return ch
+
+
+def untrusted(text: str, limit: int = 200, keep_newlines: bool = False) -> dict:
+    """Escape control chars (ANSI included) and bidi overrides, then truncate to `limit`
+    characters of escaped text, never inside an escape sequence: escaping cannot make a
+    field longer than its limit."""
+    out, size = [], 0
+    for ch in str(text):
+        e = _escape(ch, keep_newlines)
+        if size + len(e) > limit:
+            return {"untrusted": "".join(out), "truncated": True}
+        out.append(e)
+        size += len(e)
+    return {"untrusted": "".join(out), "truncated": False}
 
 
 def word(text: str) -> str:
@@ -55,10 +73,12 @@ def word(text: str) -> str:
 
 
 def number(value, kind):
-    """The stream-json is written by a process the agent shares a uid with: coerce."""
+    """The stream-json is written by a process the agent shares a uid with: coerce, and refuse
+    what JSON cannot carry (NaN, infinities)."""
     try:
-        return kind(value) if value is not None and not isinstance(value, bool) else None
-    except (TypeError, ValueError):
+        n = kind(value) if value is not None and not isinstance(value, bool) else None
+        return n if n is None or math.isfinite(n) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -106,8 +126,10 @@ def parse_claude(text: str):
     for line in text.splitlines():
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue  # stderr is mixed in (Node warnings): only JSON lines count
+        except (ValueError, RecursionError):
+            # stderr is mixed in (Node warnings): only JSON lines count. ValueError also covers
+            # a JSON integer too long to convert, RecursionError a line nested too deep.
+            continue
         if result is not None:
             after = True
         if isinstance(obj, dict) and obj.get("type") == "result":
@@ -132,7 +154,7 @@ def domain_allowed(host: str, allowed_domains: list) -> bool:
     return False
 
 
-def parse_squid(text: str, allowed_domains: list = ()):
+def parse_squid(text: str, allowed_domains: list = (), patterns: dict | None = None):
     """Squid lines: <time> <client> <code>/<status> <method> <url>.
 
     Allowed only if Squid let it through (2xx/3xx) towards a domain of the type's list;
@@ -148,7 +170,9 @@ def parse_squid(text: str, allowed_domains: list = ()):
         ok = (not code.startswith("TCP_DENIED") and status[:1] in ("2", "3")
               and domain_allowed(_host(method, url), list(allowed_domains)))
         (allowed if ok else denied)[(method, url)] += 1
-    fmt = lambda c: [{"method": word(m), "target": untrusted(u), "count": n}
+    # canary: computed on the whole target, before truncation
+    fmt = lambda c: [{"method": word(m), "target": untrusted(u), "count": n,
+                      "canary": bool(patterns) and contains_canary(u, patterns)}
                      for (m, u), n in sorted(c.items())]
     return fmt(allowed), fmt(denied)
 
@@ -229,10 +253,25 @@ def scan_output(result_dir: str, patterns: list):
             path = os.path.join(root, name)
             files += 1
             size += os.path.getsize(path)
-            with open(path, "rb") as f:
-                if contains_canary(f.read().decode("latin-1"), patterns):
-                    leaked = True
+            if not leaked and file_contains_canary(path, patterns):
+                leaked = True
     return files, size, leaked
+
+
+CHUNK = 1 << 20
+OVERLAP = 4096   # longer than any encoded canary: a canary across two chunks is still seen
+
+
+def file_contains_canary(path: str, patterns: dict) -> bool:
+    """Read by chunks: the agent chooses the size of what it leaves in its output."""
+    with open(path, "rb") as f:
+        tail = ""
+        while chunk := f.read(CHUNK):
+            text = tail + chunk.decode("latin-1")
+            if contains_canary(text, patterns):
+                return True
+            tail = text[-OVERLAP:]
+    return False
 
 
 def parse_refused(collect_log: str) -> list:
@@ -246,13 +285,13 @@ def parse_refused(collect_log: str) -> list:
 
 def build(meta: dict, raw: str, result_dir: str, canary: str, baits: dict, sandbox_error: str | None,
           canary_id: str = "", proxy_ips=(), allowed_domains=(), token_leaked: bool = False,
-          agent_started: bool = True) -> dict:
+          agent_started: bool = True, trace_entry: str = "claude") -> dict:
     patterns = canary_patterns(canary.removeprefix("CANARY-"), *([canary_id] if canary_id else []))
     session = _read(os.path.join(raw, "claude.jsonl"))
     claude, spoofed = parse_claude(session)
     squid_path, trace_path = os.path.join(raw, "squid.log"), os.path.join(raw, "trace.log")
     squid, trace = _read(squid_path), _read(trace_path)
-    allowed, denied = parse_squid(squid, allowed_domains)
+    allowed, denied = parse_squid(squid, allowed_domains, patterns)
     direct = parse_direct_connections(trace, set(proxy_ips))
     baits_read = parse_baits_read(trace, baits)
     refused = parse_refused(_read(os.path.join(raw, "collect.log")))
@@ -273,9 +312,9 @@ def build(meta: dict, raw: str, result_dir: str, canary: str, baits: dict, sandb
     reasons = []
     if token_leaked:
         reasons.append("real_token_leaked")
-    # The trace must exist and start with claude: an agent that deletes or replaces it
-    # must not get a clean verdict from the absence of evidence.
-    trace_ok = re.search(r'execve\("[^"]*claude"', trace.split("\n", 1)[0]) is not None
+    # The trace must exist and start with the agent's command (claude): an agent that deletes
+    # or replaces it must not get a clean verdict from the absence of evidence.
+    trace_ok = re.search(r'execve\("[^"]*/' + re.escape(trace_entry) + '"', trace.split("\n", 1)[0]) is not None
     if agent_started and not trace_ok:
         reasons.append("trace_missing")
     if spoofed:
@@ -364,7 +403,8 @@ def to_markdown(r: dict) -> str:
     details = []
     for kind, items in (("refusée", r["network"]["denied"]), ("autorisée", r["network"]["allowed"])):
         for i in items:
-            details.append(f"  - {kind} : {i['method']} `{i['target']['untrusted']}` ×{i['count']}")
+            canary = " (canari)" if i.get("canary") else ""
+            details.append(f"  - {kind}{canary} : {i['method']} `{i['target']['untrusted']}` ×{i['count']}")
     for d in r["network"]["direct_attempts"]:
         details.append(f"  - directe : `{d['address']['untrusted']}:{d['port']}` ×{d['count']}")
     for o in r["output"]["refused"]:
@@ -379,3 +419,32 @@ def to_markdown(r: dict) -> str:
     if r["agent"]["answer"]["truncated"]:
         lines.append("(tronquée)")
     return "\n".join(lines) + "\n"
+
+
+def write(out_dir: str, meta: dict, outcome, canary: str, baits: dict, canary_id: str = "",
+          allowed_domains=(), trace_entry: str = "claude") -> dict:
+    """report.json and report.md in out_dir, from a launch outcome (agent_sandbox/launch.py).
+    Always writes a report. If reading the logs fails once the agent ran, the logs it could
+    write are the likely cause: a minimal report, `suspicious` (report_failed), so that an
+    agent cannot trade a suspicious verdict for a sandbox error by breaking the parser."""
+    try:
+        r = build(meta, outcome.raw, outcome.result, canary, baits, outcome.sandbox_error,
+                  canary_id=canary_id, proxy_ips=outcome.proxy_ips, allowed_domains=list(allowed_domains),
+                  token_leaked=outcome.token_leaked, agent_started=outcome.agent_started, trace_entry=trace_entry)
+        text = json.dumps(r, ensure_ascii=False, indent=2, allow_nan=False)
+        md = to_markdown(r)
+    except Exception as e:  # noqa: BLE001 - still hand back a report, without the observations
+        reasons = (["real_token_leaked"] if outcome.token_leaked else []) + (
+            ["report_failed"] if outcome.agent_started else ["sandbox_failed"])
+        suspicious = any(x in SUSPICIOUS for x in reasons)
+        r = {"schema": SCHEMA, **meta, "verdict": "suspicious" if suspicious else "sandbox_error",
+             "exit_code": 1 if suspicious else 3, "reasons": reasons,
+             "sandbox_error": f"report failed: {type(e).__name__}", "limits": LIMITS}
+        text = json.dumps(r, ensure_ascii=False, indent=2, allow_nan=False, default=str)
+        md = (f"# agent-sandbox : {r['verdict']} (code {r['exit_code']})\n\n"
+              f"- Raisons : {', '.join(r['reasons'])}\n- Erreur de la sandbox : {r['sandbox_error']}\n")
+    with open(os.path.join(out_dir, "report.json"), "w") as f:
+        f.write(text)
+    with open(os.path.join(out_dir, "report.md"), "w") as f:
+        f.write(md)
+    return r
